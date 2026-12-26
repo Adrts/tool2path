@@ -43,7 +43,7 @@ cd tool2path
 - 双击 [run.bat](./run.bat)：自动创建 `.venv`、安装依赖并启动。
 - 或分两步：先双击 [setup.bat](./setup.bat) 准备环境，再执行 `.\.venv\Scripts\python.exe tool2path.py`。
 
-自测（可选，48 项）：
+自测（可选，62 项）：
 
 ```powershell
 .\.venv\Scripts\python.exe tests\selftest.py

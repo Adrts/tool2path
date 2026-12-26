@@ -1,0 +1,70 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tool2path"
+version = "1.1.0"
+description = "工具链 PATH 管理器（单文件版）"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "CC0-1.0"
+license-files = ["LICENSE"]
+dependencies = [
+    "PySide6>=6.9",
+]
+
+[project.optional-dependencies]
+build = [
+    "pyinstaller",
+]
+
+[tool.setuptools]
+py-modules = ["tool2path"]
+
+[tool.mypy]
+python_version = "3.10"
+python_executable = ".venv/Scripts/python.exe"
+files = ["tool2path.py", "tests/selftest.py"]
+strict = true
+warn_unreachable = true
+disallow_any_explicit = true
+disallow_any_unimported = true
+enable_error_code = [
+    "truthy-bool",
+    "redundant-expr",
+    "possibly-undefined",
+    "ignore-without-code",
+]
+show_error_codes = true
+
+[tool.ruff]
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["ANN", "PYI", "UP", "B", "TC", "TID", "PGH"]
+
+[tool.ty.environment]
+python = ".venv"
+python-version = "3.10"
+python-platform = "win32"
+
+[tool.ty.analysis]
+strict-equality-semantics = true
+strict-generic-narrowing = true
+
+[tool.ty.rules]
+all = "error"
+# Python 3.10 运行时没有 typing.override（3.12 才加入），不引入额外依赖
+missing-override-decorator = "ignore"
+
+[tool.pyrefly]
+project-includes = ["tool2path.py", "tests/selftest.py"]
+python-version = "3.10"
+python-platform = "win32"
+python-interpreter-path = ".venv/Scripts/python.exe"
+preset = "strict"
+
+[tool.pyrefly.errors]
+# 与 ty 同理：目标版本 Python 3.10 无法使用 typing.override
+missing-override-decorator = "ignore"

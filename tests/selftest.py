@@ -10,7 +10,13 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+import threading
+import time
 import traceback
+from typing import TYPE_CHECKING, cast
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
@@ -18,24 +24,28 @@ if ROOT not in sys.path:
 
 import tool2path as tpm                                                # noqa: E402
 from tool2path import (                                                # noqa: E402
-    ANCHOR, DEFAULT_CONFIG_NAME, Engine, MANAGED, RegistryApi,
-    ConfigUnreadableError,
+    ANCHOR, DEFAULT_CONFIG_NAME, Engine, MANAGED, OpResult, RegistryApi,
+    Toolchain, ConfigUnreadableError,
 )
 
 
 class FakeRegistry(RegistryApi):
     """内存假注册表：不触碰真实 HKCU。"""
 
-    def __init__(self, user: str = "", user_type: int = tpm.REG_EXPAND_SZ):
-        self.user = user
-        self.user_type = user_type
+    def __init__(self, user: object = "",
+                 user_type: int = tpm.REG_EXPAND_SZ) -> None:
+        self.user: object = user
+        self.user_type: int = user_type
         self.allow_write = True
+        self.read_error: Exception | None = None
         self.calls: list[tuple[str, str]] = []
 
-    def read_user(self):
+    def read_user(self) -> tuple[object, int | None]:
+        if self.read_error is not None:
+            raise self.read_error
         return self.user, self.user_type
 
-    def write_user(self, value, reg_type):
+    def write_user(self, value: str, reg_type: int) -> None:
         self.calls.append(("user", value))
         if not self.allow_write:
             raise PermissionError("denied")
@@ -43,11 +53,27 @@ class FakeRegistry(RegistryApi):
         self.user_type = reg_type
 
 
-def make_engine(reg, tmp: str, preset: str | None = None) -> Engine:
+class BlockingRegistry(FakeRegistry):
+    """写入时阻塞的假注册表：稳定构造“写盘进行中”的并发窗口（仅 GUI 测试用）。"""
+
+    def __init__(self, user: object = "") -> None:
+        super().__init__(user=user)
+        self.write_started = threading.Event()
+        self.release_write = threading.Event()
+
+    def write_user(self, value: str, reg_type: int) -> None:
+        self.write_started.set()
+        if not self.release_write.wait(5):
+            raise TimeoutError("测试未释放写盘阻塞")
+        super().write_user(value, reg_type)
+
+
+def make_engine(reg: RegistryApi, tmp: str,
+                preset: str | None = None) -> Engine:
     cfg = os.path.join(tmp, DEFAULT_CONFIG_NAME)
     if preset is not None:
         with open(cfg, "w", encoding="utf-8") as f:
-            f.write(preset)
+            _ = f.write(preset)
     return Engine(registry=reg, config_path=cfg)
 
 
@@ -55,11 +81,11 @@ def values(engine: Engine) -> list[str]:
     return [r.value_raw for r in engine.rows()]
 
 
-def add(engine: Engine, d: str):
+def add(engine: Engine, d: str) -> OpResult:
     return engine.register_toolchain(d)
 
 
-def tool(engine: Engine, d: str):
+def tool(engine: Engine, d: str) -> Toolchain:
     t = engine.library.by_norm(tpm.norm_path(d))
     assert t is not None, d
     return t
@@ -76,16 +102,22 @@ def lib_dirs(engine: Engine) -> list[str]:
     return [t.entry_dir for t in engine.library.sorted()]
 
 
+def current_user(reg: FakeRegistry) -> str:
+    user = reg.user
+    assert isinstance(user, str)
+    return user
+
+
 # ============================================================================
 # R0 / 配置文件
 # ============================================================================
-def test_registry_api_is_user_only():
+def test_registry_api_is_user_only() -> None:
     assert not hasattr(RegistryApi, "read_system")
     assert not hasattr(RegistryApi, "write_system")
     assert not hasattr(RegistryApi, "can_write_system")
 
 
-def test_config_file_auto_created_on_missing():
+def test_config_file_auto_created_on_missing() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         reg = FakeRegistry()
         e = make_engine(reg, tmp)
@@ -96,7 +128,7 @@ def test_config_file_auto_created_on_missing():
         assert e.left_items() == []
 
 
-def test_config_is_sole_source_and_display_derived():
+def test_config_is_sole_source_and_display_derived() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         reg = FakeRegistry()
         e = make_engine(reg, tmp, preset=("# my header\n"
@@ -113,7 +145,7 @@ def test_config_is_sole_source_and_display_derived():
         assert text.startswith("# my header")
 
 
-def test_save_produces_no_temp_or_backup_files():
+def test_save_produces_no_temp_or_backup_files() -> None:
     """落盘不得产生 .bak / .tmp / 其他残留文件。"""
     with tempfile.TemporaryDirectory() as tmp:
         reg = FakeRegistry()
@@ -126,7 +158,7 @@ def test_save_produces_no_temp_or_backup_files():
         assert names == [DEFAULT_CONFIG_NAME], names
 
 
-def test_config_duplicate_lines_collapsed_with_issue():
+def test_config_duplicate_lines_collapsed_with_issue() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         reg = FakeRegistry()
         e = make_engine(reg, tmp, preset="- C:\\Go\\bin\n- c:\\go\\bin\\\n- C:\\Py\n")
@@ -135,7 +167,7 @@ def test_config_duplicate_lines_collapsed_with_issue():
         assert any("重复" in w for w in e.warnings)
 
 
-def test_external_change_detected_and_reload():
+def test_external_change_detected_and_reload() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         reg = FakeRegistry()
         e = make_engine(reg, tmp, preset="- C:\\Py\n")
@@ -151,7 +183,7 @@ def test_external_change_detected_and_reload():
 # ============================================================================
 # 读取 / 分类
 # ============================================================================
-def test_start_classifies_anchor_and_managed():
+def test_start_classifies_anchor_and_managed() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         reg = FakeRegistry(user=r"C:\Windows;C:\Go\bin")
         e = make_engine(reg, tmp, preset="- C:\\Go\\bin\n")
@@ -160,7 +192,7 @@ def test_start_classifies_anchor_and_managed():
         assert e.left_items() == []
 
 
-def test_left_items_only_unjoined():
+def test_left_items_only_unjoined() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         e = make_engine(FakeRegistry(), tmp)
         e.start()
@@ -173,13 +205,13 @@ def test_left_items_only_unjoined():
 # ============================================================================
 # 路径分隔符规范化（GUI 选目录返回 '/' 导致 PATH 编辑器退化为字符串模式）
 # ============================================================================
-def test_clean_entry_dir_and_norm_path_use_backslash():
+def test_clean_entry_dir_and_norm_path_use_backslash() -> None:
     assert tpm.clean_entry_dir(r"D:/Toolchains/tool2path") == r"D:\Toolchains\tool2path"
     assert tpm.clean_entry_dir('"D:/a/b/"') == r"D:\a\b"
     assert tpm.norm_path(r"D:/Toolchains/Foo") == tpm.norm_path(r"d:\toolchains\foo")
 
 
-def test_gui_add_with_forward_slash_writes_backslash_to_config_and_path():
+def test_gui_add_with_forward_slash_writes_backslash_to_config_and_path() -> None:
     """GUI 选目录（Qt 返回 '/'）→ 报备 → 移入 → 应用：配置与 PATH 都应是反斜杠。"""
     with tempfile.TemporaryDirectory() as tmp:
         reg = FakeRegistry()
@@ -194,7 +226,7 @@ def test_gui_add_with_forward_slash_writes_backslash_to_config_and_path():
         assert reg.user == r"D:\Toolchains\tool2path", reg.user
 
 
-def test_managed_entry_first_position_slash_is_canonicalized_on_apply():
+def test_managed_entry_first_position_slash_is_canonicalized_on_apply() -> None:
     """已部署的旧 PATH：本软件条目用 '/' 且在第一位，重排应用后写回反斜杠。"""
     with tempfile.TemporaryDirectory() as tmp:
         reg = FakeRegistry(user="D:/Toolchains/tool2path;C:\\Windows\\System32")
@@ -207,12 +239,13 @@ def test_managed_entry_first_position_slash_is_canonicalized_on_apply():
         e.move_out_rows([uid_of(e, r"D:\Toolchains\tool2path")])
         e.move_in_selected([tool(e, r"D:\Toolchains\tool2path").id])
         assert e.apply().ok
-        assert "D:/" not in reg.user, reg.user
-        assert r"D:\Toolchains\tool2path" in reg.user
-        assert r"C:\Windows\System32" in reg.user
+        user = current_user(reg)
+        assert "D:/" not in user, user
+        assert r"D:\Toolchains\tool2path" in user
+        assert r"C:\Windows\System32" in user
 
 
-def test_duplicate_across_separator_styles_blocked():
+def test_duplicate_across_separator_styles_blocked() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         reg = FakeRegistry()
         e = make_engine(reg, tmp)
@@ -226,7 +259,7 @@ def test_duplicate_across_separator_styles_blocked():
 # ============================================================================
 # R6 唯一性 / R1 接管
 # ============================================================================
-def test_duplicate_register_blocked_case_insensitive():
+def test_duplicate_register_blocked_case_insensitive() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         e = make_engine(FakeRegistry(), tmp)
         e.start()
@@ -236,7 +269,7 @@ def test_duplicate_register_blocked_case_insensitive():
         assert len(e.library.sorted()) == 1
 
 
-def test_takeover_anchor_becomes_managed():
+def test_takeover_anchor_becomes_managed() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         reg = FakeRegistry(user=r"C:\Windows\System32;C:\Program Files\nodejs")
         e = make_engine(reg, tmp)
@@ -252,7 +285,7 @@ def test_takeover_anchor_becomes_managed():
 # ============================================================================
 # R4 / R7：移入 → 应用
 # ============================================================================
-def test_move_in_appends_user_bottom_and_apply():
+def test_move_in_appends_user_bottom_and_apply() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         reg = FakeRegistry()
         e = make_engine(reg, tmp)
@@ -272,7 +305,7 @@ def test_move_in_appends_user_bottom_and_apply():
         assert lib_dirs(e) == [r"C:\Go\bin", r"C:\Python\Scripts"]   # 移入不改配置文件
 
 
-def test_move_in_drop_to_top_slot():
+def test_move_in_drop_to_top_slot() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         reg = FakeRegistry(user=r"C:\Anchor")
         e = make_engine(reg, tmp)
@@ -283,7 +316,7 @@ def test_move_in_drop_to_top_slot():
         assert e.anchor_invariant_check() == []
 
 
-def test_batch_move_in_skips_existing_keeps_group():
+def test_batch_move_in_skips_existing_keeps_group() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         reg = FakeRegistry(user=r"C:\Go\bin")
         e = make_engine(reg, tmp)
@@ -303,7 +336,7 @@ def test_batch_move_in_skips_existing_keeps_group():
 # ============================================================================
 # 移出 / 回库尾
 # ============================================================================
-def test_move_out_appends_to_config_tail_and_undo():
+def test_move_out_appends_to_config_tail_and_undo() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         reg = FakeRegistry(user=r"C:\A;C:\B;C:\C")
         e = make_engine(reg, tmp)
@@ -319,7 +352,7 @@ def test_move_out_appends_to_config_tail_and_undo():
         assert values(e) == [r"C:\A", r"C:\B", r"C:\C"]
 
 
-def test_anchor_cannot_be_moved_out_or_dragged():
+def test_anchor_cannot_be_moved_out_or_dragged() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         reg = FakeRegistry(user=r"C:\Anchor1;C:\Anchor2")
         e = make_engine(reg, tmp)
@@ -333,7 +366,7 @@ def test_anchor_cannot_be_moved_out_or_dragged():
 # ============================================================================
 # R5 反向拖回（右 → 左 = 移出）
 # ============================================================================
-def test_move_out_drop_inserts_config_slot():
+def test_move_out_drop_inserts_config_slot() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         reg = FakeRegistry(user=r"C:\A;C:\B;C:\C")
         e = make_engine(reg, tmp)
@@ -351,7 +384,7 @@ def test_move_out_drop_inserts_config_slot():
         assert lib_dirs(e) == [r"C:\A", r"C:\B", r"C:\C"]
 
 
-def test_move_out_drop_blank_area_appends_tail():
+def test_move_out_drop_blank_area_appends_tail() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         reg = FakeRegistry(user=r"C:\A;C:\B;C:\C")
         e = make_engine(reg, tmp)
@@ -365,7 +398,7 @@ def test_move_out_drop_blank_area_appends_tail():
         assert reg.user == r"C:\A;C:\C"
 
 
-def test_move_out_drop_group_order_is_right_display_order():
+def test_move_out_drop_group_order_is_right_display_order() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         reg = FakeRegistry(user=r"C:\A;C:\B;C:\C")
         e = make_engine(reg, tmp)
@@ -378,7 +411,7 @@ def test_move_out_drop_group_order_is_right_display_order():
         assert values(e) == [r"C:\A"]
 
 
-def test_move_group_keeps_relative_order():
+def test_move_group_keeps_relative_order() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         reg = FakeRegistry(user=r"C:\A;C:\B;C:\C")
         e = make_engine(reg, tmp)
@@ -395,7 +428,7 @@ def test_move_group_keeps_relative_order():
         assert reg.user == r"C:\B;C:\C;C:\A"
 
 
-def test_move_group_drop_bottom():
+def test_move_group_drop_bottom() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         reg = FakeRegistry(user=r"C:\A;C:\B;C:\C")
         e = make_engine(reg, tmp)
@@ -410,7 +443,7 @@ def test_move_group_drop_bottom():
 # ============================================================================
 # ▲ ▼
 # ============================================================================
-def test_step_move_managed_only():
+def test_step_move_managed_only() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         reg = FakeRegistry(user=r"C:\A;C:\B;C:\C")
         e = make_engine(reg, tmp)
@@ -425,7 +458,7 @@ def test_step_move_managed_only():
         assert not e.step_move("not-exist", up=True).ok
 
 
-def test_step_move_boundary_and_anchor_rejected():
+def test_step_move_boundary_and_anchor_rejected() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         reg = FakeRegistry(user=r"C:\A;C:\B;C:\C")
         e = make_engine(reg, tmp)
@@ -437,7 +470,7 @@ def test_step_move_boundary_and_anchor_rejected():
         assert values(e) == [r"C:\A", r"C:\B", r"C:\C"]
 
 
-def test_anchor_step_move_rejected():
+def test_anchor_step_move_rejected() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         reg = FakeRegistry(user=r"C:\WinAnchor;C:\X")
         e = make_engine(reg, tmp)
@@ -449,7 +482,7 @@ def test_anchor_step_move_rejected():
 # ============================================================================
 # 撤销 / 放弃
 # ============================================================================
-def test_undo_last_and_group():
+def test_undo_last_and_group() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         reg = FakeRegistry()
         e = make_engine(reg, tmp)
@@ -469,7 +502,7 @@ def test_undo_last_and_group():
         assert e.pending_count() == 0
 
 
-def test_discard_pending_restores_prestate():
+def test_discard_pending_restores_prestate() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         reg = FakeRegistry()
         e = make_engine(reg, tmp)
@@ -486,7 +519,7 @@ def test_discard_pending_restores_prestate():
 # ============================================================================
 # R2 断言
 # ============================================================================
-def test_anchor_invariant_detects_manual_break():
+def test_anchor_invariant_detects_manual_break() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         reg = FakeRegistry(user=r"C:\A1;C:\A2;C:\M")
         e = make_engine(reg, tmp)
@@ -504,7 +537,7 @@ def test_anchor_invariant_detects_manual_break():
 # ============================================================================
 # 删除报备
 # ============================================================================
-def test_delete_in_path_creates_move_out_pending():
+def test_delete_in_path_creates_move_out_pending() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         reg = FakeRegistry(user=r"C:\Node")
         e = make_engine(reg, tmp)
@@ -523,7 +556,7 @@ def test_delete_in_path_creates_move_out_pending():
         assert reg.user == ""
 
 
-def test_delete_not_in_path_immediate():
+def test_delete_not_in_path_immediate() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         reg = FakeRegistry()
         e = make_engine(reg, tmp)
@@ -537,18 +570,21 @@ def test_delete_not_in_path_immediate():
 # ============================================================================
 # R8 失效目录：判定 / 重建 / 删除声明
 # ============================================================================
-def test_dir_missing_rule_for_toolchain():
+def test_dir_missing_rule_for_toolchain() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         d = os.path.join(tmp, "tool")
         t = tpm.Toolchain(id="a", name="tool", entry_dir=d)
-        assert t.dir_missing
+        missing = t.dir_missing
+        assert missing
         os.makedirs(d)
-        assert not t.dir_missing
-        assert not tpm.Toolchain(id="b", name="npm",
-                                 entry_dir=r"%USERPROFILE%\npm").dir_missing
+        missing = t.dir_missing
+        assert not missing
+        var_missing = tpm.Toolchain(id="b", name="npm",
+                                    entry_dir=r"%USERPROFILE%\npm").dir_missing
+        assert not var_missing
 
 
-def test_delete_decl_text_adapts_to_dir_state():
+def test_delete_decl_text_adapts_to_dir_state() -> None:
     """确认框第二句按目录现状自适应：目录在 → 承诺不动磁盘；目录不在 → 只说移除登记。"""
     with tempfile.TemporaryDirectory() as tmp:
         present = os.path.join(tmp, "present")
@@ -563,7 +599,7 @@ def test_delete_decl_text_adapts_to_dir_state():
         assert "失去报备身份" in tpm.delete_decl_text("d", gone, in_path_managed=True)
 
 
-def test_row_missing_covers_anchor_and_managed():
+def test_row_missing_covers_anchor_and_managed() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         present = os.path.join(tmp, "present")
         gone = os.path.join(tmp, "gone")
@@ -582,7 +618,7 @@ def test_row_missing_covers_anchor_and_managed():
         assert e.anchor_invariant_check() == []
 
 
-def test_missing_count_covers_left_right_and_anchor():
+def test_missing_count_covers_left_right_and_anchor() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         present = os.path.join(tmp, "present")
         os.makedirs(present)
@@ -598,7 +634,7 @@ def test_missing_count_covers_left_right_and_anchor():
         assert e.missing_count() == 2
 
 
-def test_rebuild_dir_creates_multilevel_and_clears_missing():
+def test_rebuild_dir_creates_multilevel_and_clears_missing() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         deep = os.path.join(tmp, "a", "b", "c")
         reg = FakeRegistry(user=deep)
@@ -611,7 +647,7 @@ def test_rebuild_dir_creates_multilevel_and_clears_missing():
         assert e.pending_count() == 0                   # 重建不进待应用
 
 
-def test_rebuild_dir_failures_keep_files_intact():
+def test_rebuild_dir_failures_keep_files_intact() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         e = make_engine(FakeRegistry(), tmp)
         e.start()
@@ -628,7 +664,7 @@ def test_rebuild_dir_failures_keep_files_intact():
         assert not res.ok and res.message
 
 
-def test_delete_missing_library_immediate_write():
+def test_delete_missing_library_immediate_write() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         gone = os.path.join(tmp, "gone")
         keep = os.path.join(tmp, "keep")
@@ -643,7 +679,7 @@ def test_delete_missing_library_immediate_write():
         assert text.startswith("# my header") and gone not in text
 
 
-def test_delete_missing_managed_in_path_pending_and_undo():
+def test_delete_missing_managed_in_path_pending_and_undo() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         gone = os.path.join(tmp, "gone")
         reg = FakeRegistry(user=gone)
@@ -659,10 +695,10 @@ def test_delete_missing_managed_in_path_pending_and_undo():
         assert values(e) == [gone]
         assert e.delete_toolchain(tid).ok
         assert e.apply().ok
-        assert gone not in reg.user
+        assert gone not in current_user(reg)
 
 
-def test_delete_missing_anchor_pending_only_config_untouched():
+def test_delete_missing_anchor_pending_only_config_untouched() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         a = os.path.join(tmp, "a")
         gone = os.path.join(tmp, "gone")
@@ -681,7 +717,7 @@ def test_delete_missing_anchor_pending_only_config_untouched():
         assert reg.user == a
 
 
-def test_delete_missing_anchor_undo_restores_order():
+def test_delete_missing_anchor_undo_restores_order() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         a = os.path.join(tmp, "a")
         b = os.path.join(tmp, "b")
@@ -698,7 +734,7 @@ def test_delete_missing_anchor_undo_restores_order():
         assert e.anchor_invariant_check() == []
 
 
-def test_remove_missing_rows_rejects_existing_and_managed():
+def test_remove_missing_rows_rejects_existing_and_managed() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         present = os.path.join(tmp, "present")
         gone = os.path.join(tmp, "gone")
@@ -712,7 +748,7 @@ def test_remove_missing_rows_rejects_existing_and_managed():
         assert e.pending_count() == 0 and values(e) == [present, gone]
 
 
-def test_config_unreadable_raises_on_start():
+def test_config_unreadable_raises_on_start() -> None:
     """配置文件存在但读不出来：start() 抛 ConfigUnreadableError（由入口弹窗并退出）。"""
     with tempfile.TemporaryDirectory() as tmp:
         cfg = os.path.join(tmp, DEFAULT_CONFIG_NAME)
@@ -726,7 +762,7 @@ def test_config_unreadable_raises_on_start():
             raise AssertionError("start() 应当抛出 ConfigUnreadableError")
 
 
-def test_unreadable_reload_raises_and_never_wipes_config():
+def test_unreadable_reload_raises_and_never_wipes_config() -> None:
     """运行中重载 / 刷新读不到文件：抛错，且报备库与磁盘文件都不被改动。"""
     with tempfile.TemporaryDirectory() as tmp:
         cfg = os.path.join(tmp, DEFAULT_CONFIG_NAME)
@@ -750,7 +786,7 @@ def test_unreadable_reload_raises_and_never_wipes_config():
         assert "C:\\tools\\a" in text and "C:\\tools\\b" in text  # 写回仍是完整清单
 
 
-def test_undo_and_discard_never_wipe_config():
+def test_undo_and_discard_never_wipe_config() -> None:
     """带待应用变更时撤销 / 放弃：磁盘文件必须逐字节不变（DEFECT-001 回归）。"""
     with tempfile.TemporaryDirectory() as tmp:
         cfg = os.path.join(tmp, DEFAULT_CONFIG_NAME)
@@ -771,7 +807,7 @@ def test_undo_and_discard_never_wipe_config():
 # ============================================================================
 # 写回失败 / 超长 / 重载
 # ============================================================================
-def test_write_failure_keeps_pending():
+def test_write_failure_keeps_pending() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         reg = FakeRegistry()
         e = make_engine(reg, tmp)
@@ -784,11 +820,11 @@ def test_write_failure_keeps_pending():
         assert e.pending_count() == 1
         reg.allow_write = True
         assert e.apply().ok
-        assert reg.user == r"C:\T"
+        assert current_user(reg) == r"C:\T"
         assert e.pending_count() == 0
 
 
-def test_too_long_needs_confirm():
+def test_too_long_needs_confirm() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         reg = FakeRegistry()
         e = make_engine(reg, tmp)
@@ -810,7 +846,7 @@ def test_too_long_needs_confirm():
             tpm.PATH_LENGTH_LIMIT = old
 
 
-def test_reload_config_reclassifies_rows():
+def test_reload_config_reclassifies_rows() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         reg = FakeRegistry(user=r"C:\Node;C:\Py")
         e = make_engine(reg, tmp)
@@ -825,7 +861,7 @@ def test_reload_config_reclassifies_rows():
         assert e.pending_count() == 0
 
 
-def test_refresh_merges_reload_and_reread():
+def test_refresh_merges_reload_and_reread() -> None:
     """刷新 = 重读配置 + 重读注册表 + 重扫存在性；放弃全部待应用变更。"""
     with tempfile.TemporaryDirectory() as tmp:
         node = os.path.join(tmp, "node")
@@ -863,9 +899,152 @@ def test_refresh_merges_reload_and_reread():
 
 
 # ============================================================================
+# P0 安全回归：写前重读 / fail-closed / 写盘锁
+# ============================================================================
+def test_apply_detects_external_path_change() -> None:
+    """外部改动注册表 PATH 后应用必须中止：不覆盖、不清待应用。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        reg = FakeRegistry(user=r"C:\A;C:\B")
+        e = make_engine(reg, tmp)
+        assert e.start().ok
+        assert add(e, r"C:\C").ok
+        assert e.move_in_selected([tool(e, r"C:\C").id]).ok
+        reg.user = r"C:\B;C:\X"                          # 外部改动：删 A、加 X、换序
+        out = e.apply()
+        assert not out.ok and out.conflict
+        assert reg.user == r"C:\B;C:\X"                  # 注册表原样未动
+        assert reg.calls == []                           # 未调用 write_user
+        assert e.pending_count() == 1 and e.pending_entries() == 1
+        assert "外部" in "\n".join(out.messages)
+
+
+def test_apply_detects_external_type_change_only() -> None:
+    """原始字符串相同、仅值类型被外部改动，也必须判为冲突。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        reg = FakeRegistry(user=r"C:\A")
+        e = make_engine(reg, tmp)
+        e.start()
+        add(e, r"C:\B")
+        e.move_in_selected([tool(e, r"C:\B").id])
+        reg.user_type = tpm.REG_SZ                       # 外部只改了类型
+        out = e.apply()
+        assert not out.ok and out.conflict
+        assert reg.user == r"C:\A" and reg.user_type == tpm.REG_SZ
+        assert reg.calls == [] and e.pending_entries() == 1
+
+
+def test_apply_baseline_refreshes_after_success_and_detects_later_change() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        reg = FakeRegistry()
+        e = make_engine(reg, tmp)
+        e.start()
+        add(e, r"C:\A")
+        e.move_in_selected([tool(e, r"C:\A").id])
+        assert e.apply().ok and reg.user == r"C:\A"      # 成功应用后基线更新
+
+        add(e, r"C:\B")
+        e.move_in_selected([tool(e, r"C:\B").id])
+        reg.user = r"C:\A;C:\X"                          # 此后再被外部改动
+        out = e.apply()
+        assert not out.ok and out.conflict
+        assert reg.user == r"C:\A;C:\X"
+        assert len(reg.calls) == 1                       # 只有第一次成功写入
+        assert e.pending_entries() == 1
+
+
+def test_apply_read_failure_before_write_keeps_pending() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        reg = FakeRegistry()
+        e = make_engine(reg, tmp)
+        e.start()
+        add(e, r"C:\A")
+        e.move_in_selected([tool(e, r"C:\A").id])
+        reg.read_error = PermissionError("simulated read denied")
+        out = e.apply()
+        assert not out.ok and not out.conflict and not out.written
+        assert reg.calls == [] and reg.user == ""
+        assert e.pending_entries() == 1
+
+
+def test_start_registry_read_failure_is_fail_closed() -> None:
+    """启动读注册表失败：不得以空 PATH 继续，后续 apply 必须被拒绝。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        reg = FakeRegistry(user=r"C:\Windows;C:\Tools")
+        reg.read_error = PermissionError("simulated read denied")
+        e = make_engine(reg, tmp)
+        res = e.start()
+        assert not res.ok and "读取用户级 PATH 失败" in res.message
+        assert e._path_loaded is False and e.rows() == []
+
+        assert add(e, r"C:\New").ok
+        e.move_in_selected([tool(e, r"C:\New").id])
+        out = e.apply()
+        assert not out.ok and not out.written
+        assert reg.calls == []                           # 未发生任何写入
+        assert reg.user == r"C:\Windows;C:\Tools"
+        assert e.pending_entries() == 1                  # 待应用保留，便于界面解释
+
+
+def test_start_rejects_unsupported_registry_type() -> None:
+    """Path 被损坏为 REG_BINARY 等非字符串类型：启动即失败，不进入可写状态。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        reg = FakeRegistry(user=b"\x00\x01", user_type=3)   # 3 = REG_BINARY
+        e = make_engine(reg, tmp)
+        res = e.start()
+        assert not res.ok and "读取用户级 PATH 失败" in res.message
+        assert e._path_loaded is False and reg.calls == []
+
+
+def test_start_accepts_missing_path_value_as_empty() -> None:
+    """Path 值不存在（None, None）是合法空 PATH，仍可正常启动并首次写入。"""
+    class MissingRegistry(FakeRegistry):
+        def read_user(self) -> tuple[object, int | None]:
+            return None, None
+
+    with tempfile.TemporaryDirectory() as tmp:
+        reg = MissingRegistry()
+        e = make_engine(reg, tmp)
+        res = e.start()
+        assert res.ok and e._path_loaded and e.rows() == []
+        add(e, r"C:\A")
+        e.move_in_selected([tool(e, r"C:\A").id])
+        out = e.apply()
+        assert out.ok and reg.user == r"C:\A"
+        assert reg.user_type == tpm.REG_EXPAND_SZ
+
+
+def test_refresh_registry_read_failure_keeps_state_pending_and_config() -> None:
+    """刷新时读注册表失败：rows / pending / 配置文件全部保持原样，不半提交。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        reg = FakeRegistry(user=r"C:\Anchor")
+        e = make_engine(reg, tmp)
+        e.start()
+        add(e, r"C:\A")
+        e.move_in_selected([tool(e, r"C:\A").id])
+        rows_before = values(e)
+        pending_before = e.pending_entries()
+        with open(e.library.path, "a", encoding="utf-8") as f:
+            f.write("- C:\\External\n")                 # 外部改了配置，但本次刷新不应载入
+        disk_before = open(e.library.path, "rb").read()
+
+        reg.read_error = OSError("simulated read failure")
+        res = e.refresh()
+        assert not res.ok and "刷新失败" in res.message
+        assert values(e) == rows_before
+        assert e.pending_entries() == pending_before
+        assert lib_dirs(e) == [r"C:\A"]                  # 未提前重载配置
+        assert open(e.library.path, "rb").read() == disk_before   # 未覆盖/删改配置
+
+        reg.read_error = None
+        res2 = e.refresh()                               # 解除故障后恢复正常刷新语义
+        assert res2.ok and e.pending_count() == 0
+        assert r"C:\External" in lib_dirs(e)
+
+
+# ============================================================================
 # GUI 离屏冒烟
 # ============================================================================
-def test_gui_smoke_offscreen():
+def test_gui_smoke_offscreen() -> None:
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication, QPushButton
 
@@ -897,8 +1076,8 @@ def test_gui_smoke_offscreen():
                     win.lib_list.visualItemRect(win.lib_list.item(0)).center()))
             assert win._library_slot(win.lib_list, pos) is not None
 
-        py_id = e.library.by_norm(tpm.norm_path(r"C:\Python")).id
-        node_id = e.library.by_norm(tpm.norm_path(r"C:\Node")).id
+        py_id = tool(e, r"C:\Python").id
+        node_id = tool(e, r"C:\Node").id
         assert e.move_in_selected([py_id, node_id]).ok
         win._refresh()
         app.processEvents()
@@ -920,8 +1099,8 @@ def test_gui_smoke_offscreen():
         win._refresh()
         assert len(e.rows()) == 1
 
-        win_id = e.library.by_norm(tpm.norm_path(r"C:\Windows\System32")).id
-        assert e.delete_toolchain(win_id).ok
+        missing = tool(e, r"C:\Windows\System32").id
+        assert e.delete_toolchain(missing).ok
         win._refresh()
         assert e.pending_count() == 1
         e.undo_last()
@@ -934,7 +1113,7 @@ def test_gui_smoke_offscreen():
         win._refresh()
         assert reg.user == expected and e.pending_count() == 0
 
-        def btns(txt):
+        def btns(txt: str) -> list[QPushButton]:
             return [b for b in win.findChildren(QPushButton) if txt in b.text()]
 
         win._applying = True                           # 写盘锁：全部禁用
@@ -942,10 +1121,14 @@ def test_gui_smoke_offscreen():
         for txt in ("报备新目录", "刷新", "移入", "移出",
                     "撤销", "待应用", "应用", "确认", "退出"):
             assert btns(txt) and all(not b.isEnabled() for b in btns(txt)), txt
+        for w in (win.lib_list, win.path_list, win.filter_edit):
+            assert not w.isEnabled()
         win._applying = False
         win._set_mutation_enabled(True)
         win._update_status()
         assert all(b.isEnabled() for b in btns("退出"))
+        for w in (win.lib_list, win.path_list, win.filter_edit):
+            assert w.isEnabled()
 
         win.close()
         app.processEvents()
@@ -954,7 +1137,7 @@ def test_gui_smoke_offscreen():
 # ============================================================================
 # GUI 离屏：失效行黄标与行内重建
 # ============================================================================
-def test_missing_ui_buttons_only_for_missing_rows():
+def test_missing_ui_buttons_only_for_missing_rows() -> None:
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication
 
@@ -963,13 +1146,14 @@ def test_missing_ui_buttons_only_for_missing_rows():
     app = QApplication.instance() or QApplication(sys.argv)
 
     class Stub:
-        def on_toggle(self, *a):
+        def on_toggle(self, ident: str, on: bool) -> None:
             pass
 
-        def on_step(self, *a):
+        def on_step(self, uid: str, up: bool) -> None:
             pass
 
-        def on_missing_menu(self, *a):
+        def on_missing_menu(self, panel: str, ident: str,
+                            button: object) -> None:
             pass
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -1011,19 +1195,166 @@ def test_missing_ui_buttons_only_for_missing_rows():
 
 
 # ============================================================================
+# GUI 离屏：P0 写盘锁（真实 worker 并发窗口）
+# ============================================================================
+def test_gui_apply_lock_blocks_drop_during_real_worker_write() -> None:
+    """worker 停在写盘阶段时：控件全禁、拖放/重建入口被拒、释放后正常收尾。"""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import QPoint
+    from PySide6.QtWidgets import QApplication, QWidget
+
+    from tool2path import MainWindow
+
+    app = QApplication.instance() or QApplication(sys.argv)
+    with tempfile.TemporaryDirectory() as tmp:
+        reg = BlockingRegistry(user=r"C:\Anchor")
+        e = make_engine(reg, tmp, preset="- C:\\Tool\n- C:\\Tool2\n")
+        assert e.start().ok
+        assert e.move_in_selected([tool(e, r"C:\Tool").id]).ok
+        win = MainWindow(e)
+        win.show()
+        app.processEvents()
+
+        def is_applying() -> bool:
+            return win._applying
+
+        old_info, old_warn, old_error = tpm.info, tpm.warn, tpm.error
+        seen: list[tuple[str, tuple[object, ...]]] = []
+
+        def fake_info(parent: QWidget | None, text: str,
+                      title: str = "提示") -> None:
+            seen.append(("info", (parent, text, title)))
+
+        def fake_warn(parent: QWidget | None, text: str,
+                      title: str = "警告") -> None:
+            seen.append(("warn", (parent, text, title)))
+
+        def fake_error(parent: QWidget | None, text: str,
+                       title: str = "错误") -> None:
+            seen.append(("error", (parent, text, title)))
+
+        setattr(tpm, "info", fake_info)  # noqa: B010
+        setattr(tpm, "warn", fake_warn)  # noqa: B010
+        setattr(tpm, "error", fake_error)  # noqa: B010
+        try:
+            win._do_apply(close_after=False)
+            assert reg.write_started.wait(5), "worker 未进入写盘阶段"
+            app.processEvents()
+            assert is_applying()
+            for w in (win.lib_list, win.path_list, win.filter_edit,
+                      win.apply_btn, win.confirm_btn, win.exit_btn):
+                assert not w.isEnabled()
+
+            rows_before = values(e)
+            pending_before = e.pending_entries()
+            # 直接调用拖放内部入口也必须被 _applying 守卫拒绝（防 QTimer 延迟落地）
+            win.handle_drop("path", "tools", [tool(e, r"C:\Tool2").id],
+                            win.lib_list, win.path_list, QPoint(5, 5))
+            win._finish_drop("tools", [tool(e, r"C:\Tool2").id], tpm.where_bottom())
+            win._on_rebuild_dir("library", tool(e, r"C:\Tool2").id)
+            assert values(e) == rows_before
+            assert e.pending_entries() == pending_before
+
+            reg.release_write.set()
+            deadline = time.time() + 5
+            while is_applying() and time.time() < deadline:
+                app.processEvents()
+                time.sleep(0.01)
+            assert not is_applying()
+            assert reg.user == r"C:\Anchor;C:\Tool"      # 只写入原待应用项，无并发夹带
+            assert e.pending_count() == 0
+            assert win.lib_list.isEnabled() and win.path_list.isEnabled()
+            assert win.filter_edit.isEnabled()
+            assert not [x for x in seen if x[0] == "error"], seen
+            win.close()                                    # pending 已清空，不弹确认
+            app.processEvents()
+        finally:
+            reg.release_write.set()
+            worker = win._worker
+            if worker is not None:
+                try:
+                    worker.wait(3000)                      # 完成后的 deleteLater 可能已销毁 C++ 对象
+                except RuntimeError:
+                    pass
+            tpm.info, tpm.warn, tpm.error = old_info, old_warn, old_error
+
+
+def test_gui_conflict_outcome_keeps_window_and_pending() -> None:
+    """冲突结果经 _on_apply_done：提示外部修改、窗口不关闭、待应用保留、控件恢复。"""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication, QWidget
+
+    from tool2path import MainWindow
+
+    app = QApplication.instance() or QApplication(sys.argv)
+    with tempfile.TemporaryDirectory() as tmp:
+        reg = FakeRegistry(user=r"C:\A")
+        e = make_engine(reg, tmp)
+        e.start()
+        add(e, r"C:\B")
+        e.move_in_selected([tool(e, r"C:\B").id])
+        win = MainWindow(e)
+        win.show()
+        app.processEvents()
+
+        old_error, old_info, old_warn = tpm.error, tpm.info, tpm.warn
+        errors: list[tuple[str, str]] = []
+
+        def fake_error(parent: QWidget | None, text: str,
+                       title: str = "错误") -> None:
+            errors.append((title, text))
+
+        def fake_info(parent: QWidget | None, text: str,
+                      title: str = "提示") -> None:
+            pass
+
+        def fake_warn(parent: QWidget | None, text: str,
+                      title: str = "警告") -> None:
+            pass
+
+        setattr(tpm, "error", fake_error)  # noqa: B010
+        setattr(tpm, "info", fake_info)  # noqa: B010
+        setattr(tpm, "warn", fake_warn)  # noqa: B010
+        try:
+            win._applying = True
+            win._set_mutation_enabled(False)
+            win._pending_apply_ok = True
+            outcome = tpm.ApplyOutcome(
+                ok=False, conflict=True, failed=[tpm.USER_LABEL],
+                messages=["用户级 PATH 已被外部程序改动，未写入。"])
+            win._on_apply_done(outcome)
+            app.processEvents()
+            assert errors and errors[0][0] == "PATH 已被外部修改"
+            assert win.isVisible()
+            assert not win._pending_apply_ok
+            assert e.pending_entries() == 1
+            assert win.lib_list.isEnabled() and win.path_list.isEnabled()
+            assert win.filter_edit.isEnabled()
+        finally:
+            e.pending.clear()                              # 避免 closeEvent 弹确认框
+            win._applying = False
+            win.close()
+            app.processEvents()
+            tpm.error, tpm.info, tpm.warn = old_error, old_info, old_warn
+
+
+# ============================================================================
 # 运行器
 # ============================================================================
 def main() -> int:
-    tests = [v for k, v in sorted(globals().items())
-             if k.startswith("test_") and callable(v)]
+    tests: list[tuple[str, Callable[[], None]]] = []
+    globals_map = cast("dict[str, object]", globals())
+    for k, v in sorted(globals_map.items()):
+        if k.startswith("test_") and callable(v):
+            tests.append((k, cast("Callable[[], None]", v)))
     failed: list[tuple[str, str]] = []
-    for fn in tests:
+    for name, fn in tests:
         try:
             fn()
-            print(f"  PASS  {fn.__name__}")
+            print(f"  PASS  {name}")
         except Exception:  # noqa: BLE001
-            failed.append((fn.__name__, traceback.format_exc()))
-            print(f"  FAIL  {fn.__name__}")
+            failed.append((name, traceback.format_exc()))
+            print(f"  FAIL  {name}")
     print(f"\n共 {len(tests)} 项，通过 {len(tests) - len(failed)}，失败 {len(failed)}")
     for name, tb in failed:
         print(f"\n--- {name} ---\n{tb}")

@@ -37,6 +37,7 @@ import sys
 import threading
 import time
 import uuid
+from typing import TYPE_CHECKING, Literal, Protocol, TypeAlias, cast, runtime_checkable
 
 if sys.platform != "win32":                       # Windows 专用：非 Windows 直接拒绝启动
     print("tool2path 仅支持 Windows（依赖注册表 HKCU\\Environment 与 Win32 API）。",
@@ -46,6 +47,9 @@ if sys.platform != "win32":                       # Windows 专用：非 Windows
 import ctypes                                     # noqa: E402
 import winreg                                     # noqa: E402
 
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+
 # ============================================================================
 # 应用信息与常量
 # ============================================================================
@@ -53,15 +57,17 @@ __version__ = "1.1.0"
 APP_NAME = "ToolchainPathManager"
 APP_DISPLAY_NAME = "工具链 PATH 管理器"
 
-REG_SZ = 1                                        # 注册表字符串类型
-REG_EXPAND_SZ = 2                                 # 可展开字符串类型（PATH 缺省）
-TYPE_NAMES = {REG_SZ: "REG_SZ", REG_EXPAND_SZ: "REG_EXPAND_SZ"}
-DEFAULT_REG_TYPE = REG_EXPAND_SZ                  # 用户级 PATH 缺省类型（Microsoft 约定）
-PATH_LENGTH_LIMIT = 32000                         # 写回前安全长度阈值（约）
+REG_SZ: int = 1                                   # 注册表字符串类型
+REG_EXPAND_SZ: int = 2                            # 可展开字符串类型（PATH 缺省）
+TYPE_NAMES: dict[int | None, str] = {
+    REG_SZ: "REG_SZ", REG_EXPAND_SZ: "REG_EXPAND_SZ", None: "type-None",
+}
+DEFAULT_REG_TYPE: int = REG_EXPAND_SZ             # 用户级 PATH 缺省类型（Microsoft 约定）
+PATH_LENGTH_LIMIT: int = 32000                    # 写回前安全长度阈值（约）
 
-ANCHOR = "anchor"                                 # 未报备路径（只读锚点）
-MANAGED = "managed"                               # 报备项（可操作）
-USER_LABEL = "用户级"
+ANCHOR: str = "anchor"                            # 未报备路径（只读锚点）
+MANAGED: str = "managed"                          # 报备项（可操作）
+USER_LABEL: str = "用户级"
 
 DEFAULT_CONFIG_NAME = "registered-paths.yaml"
 DEFAULT_HEADER = [
@@ -72,7 +78,7 @@ DEFAULT_HEADER = [
 LOCK = threading.RLock()
 
 
-def type_name(t: int) -> str:
+def type_name(t: int | None) -> str:
     return TYPE_NAMES.get(t, f"type-{t}")
 
 
@@ -106,23 +112,26 @@ def now_ts() -> float:
 
 
 # 插入位描述：where ∈ 'top' | 'bottom' | ('before', <row_uid / toolchain_id>)
-def where_top():
+Where: TypeAlias = Literal["top", "bottom"] | tuple[Literal["before"], str]
+
+
+def where_top() -> Where:
     return "top"
 
 
-def where_bottom():
+def where_bottom() -> Where:
     return "bottom"
 
 
-def where_before(uid: str):
+def where_before(uid: str) -> Where:
     return ("before", uid)
 
 
-def where_is_top(w) -> bool:
+def where_is_top(w: Where) -> bool:
     return w == "top"
 
 
-def where_is_bottom(w) -> bool:
+def where_is_bottom(w: Where) -> bool:
     return w == "bottom"
 
 
@@ -195,7 +204,7 @@ class ModelState:
     @classmethod
     def capture(cls, rows: list[Row],
                 library_order: list[str] | None = None,
-                tools_removed: list[Toolchain] | None = None) -> "ModelState":
+                tools_removed: list[Toolchain] | None = None) -> ModelState:
         return cls(
             rows=[copy.deepcopy(r) for r in rows],
             library_order=list(library_order) if library_order is not None else None,
@@ -208,8 +217,8 @@ class PendingGroup:
     """一组待应用变更（共享 groupId）。撤销 = 恢复 undo_snapshot。"""
     group_id: str
     description: str
+    undo_snapshot: ModelState
     count: int = 0
-    undo_snapshot: ModelState | None = None
 
 
 @dataclasses.dataclass
@@ -220,11 +229,11 @@ class OpResult:
     warnings: list[str] = dataclasses.field(default_factory=list)
 
     @classmethod
-    def ok_result(cls, message: str = "", warnings: list[str] | None = None) -> "OpResult":
+    def ok_result(cls, message: str = "", warnings: list[str] | None = None) -> OpResult:
         return cls(ok=True, message=message, warnings=warnings or [])
 
     @classmethod
-    def fail(cls, message: str) -> "OpResult":
+    def fail(cls, message: str) -> OpResult:
         return cls(ok=False, message=message)
 
 
@@ -243,9 +252,13 @@ class RegistryError(RuntimeError):
 
 
 class RegistryApi:
-    """真实 / 假的统一接口。返回 (value_or_None, reg_type)。"""
+    """真实 / 假的统一接口。返回 (value_or_None, reg_type)。
 
-    def read_user(self):
+    注册表原始值可能是任意类型（损坏为 REG_BINARY 等），因此读取结果把值
+    建模为 object，由 `_read_registry_checked` 在边界处统一校验。
+    """
+
+    def read_user(self) -> tuple[object, int | None]:
         raise NotImplementedError
 
     def write_user(self, value: str, reg_type: int) -> None:
@@ -272,15 +285,16 @@ def _broadcast_environment_change() -> None:
 class WindowsRegistry(RegistryApi):
     """只读写 HKCU\\Environment\\Path，不触碰 HKLM 与任何其他键值。"""
 
-    def read_user(self):
+    def read_user(self) -> tuple[object, int | None]:
         try:
             key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, USER_REG_PATH,
                                  0, winreg.KEY_READ)
         except FileNotFoundError:
             return None, None
         try:
-            value, rtype = winreg.QueryValueEx(key, VALUE_NAME)
-            return value, int(rtype)
+            value, rtype = cast("tuple[object, int]",
+                                winreg.QueryValueEx(key, VALUE_NAME))
+            return value, rtype
         except FileNotFoundError:
             return None, None
         finally:
@@ -301,6 +315,26 @@ class WindowsRegistry(RegistryApi):
 
 def get_registry() -> RegistryApi:
     return WindowsRegistry()
+
+
+def _read_registry_checked(reg: RegistryApi) -> tuple[str, int]:
+    """读取并校验用户级 PATH，返回 (原始字符串, 值类型)。
+
+    Path 值不存在（None, None）是合法的空 PATH，归一为 ("", REG_EXPAND_SZ)。
+    读取异常直接向上抛；非字符串值或非 REG_SZ / REG_EXPAND_SZ 类型抛
+    RegistryError —— 调用方必须 fail-closed，绝不能把它当成“空 PATH”继续写入。
+    """
+    raw, rtype = reg.read_user()
+    if raw is None and rtype is None:
+        return "", DEFAULT_REG_TYPE
+    if not isinstance(raw, str):
+        raise RegistryError(
+            f"用户级 PATH 不是字符串（值类型：{type_name(rtype)}），无法安全读取")
+    if not isinstance(rtype, int) or rtype not in (REG_SZ, REG_EXPAND_SZ):
+        raise RegistryError(
+            f"用户级 PATH 的值类型不受支持（{type_name(rtype)}），"
+            "仅支持 REG_SZ / REG_EXPAND_SZ")
+    return raw, rtype
 
 
 # ============================================================================
@@ -341,7 +375,7 @@ class ConfigUnreadableError(Exception):
     用空清单覆写用户的报备库（配置文件是报备库的唯一事实源）。
     """
 
-    def __init__(self, path: str, reason: str):
+    def __init__(self, path: str, reason: str) -> None:
         self.path = path
         self.reason = reason
         super().__init__(f"无法读取配置文件（{os.path.basename(path)}）：{reason}")
@@ -354,11 +388,11 @@ class RegisteredFileStore:
     不生成 .bak / .tmp 等任何临时文件。
     """
 
-    def __init__(self, config_path: str):
+    def __init__(self, config_path: str) -> None:
         self.path = config_path
         self._tools: dict[str, Toolchain] = {}
         self._header: list[str] = list(DEFAULT_HEADER)
-        self._sig: tuple | None = None          # (mtime_ns, size)
+        self._sig: tuple[int, int] | None = None          # (mtime_ns, size)
         self._loaded = False
 
     # ---------------------------------------------------------- 基础路径
@@ -387,7 +421,7 @@ class RegisteredFileStore:
                 self._loaded = True
                 return issues
             try:
-                with open(self.path, "r", encoding="utf-8-sig") as f:
+                with open(self.path, encoding="utf-8-sig") as f:
                     lines = f.readlines()
             except OSError as e:
                 raise ConfigUnreadableError(self.path, str(e)) from e
@@ -443,7 +477,7 @@ class RegisteredFileStore:
                 f.write(text)
             self._sig = self._snapshot()
 
-    def _snapshot(self):
+    def _snapshot(self) -> tuple[int, int] | None:
         try:
             st = os.stat(self.path)
             return (st.st_mtime_ns, st.st_size)
@@ -531,67 +565,72 @@ class ApplyOutcome:
     skipped: list[str] = dataclasses.field(default_factory=list)   # 超长被放弃 / 无变化
     failed: list[str] = dataclasses.field(default_factory=list)
     messages: list[str] = dataclasses.field(default_factory=list)
+    conflict: bool = False                                          # 写前发现 PATH 被外部改动
 
 
 class Engine:
     def __init__(self, registry: RegistryApi | None = None,
-                 config_path: str | None = None):
+                 config_path: str | None = None) -> None:
         self.reg: RegistryApi = registry or get_registry()
         # 报备库唯一事实源 = 外部配置文件（与程序同级 registered-paths.yaml）
         self.library = RegisteredFileStore(config_path or default_config_path())
         self.state = PathState()
         self.pending: list[PendingGroup] = []
         self.warnings: list[str] = []
+        self._path_loaded = False           # 只有成功读取并校验 PATH 后才可为 True
 
     # ================================================================ 启动 / 重建
     def start(self) -> OpResult:
         """启动：读取配置文件 + 读注册表建右栏。
 
         配置文件读不出来时抛 ConfigUnreadableError（调用方弹窗并退出）。
+        注册表读取 / 校验失败时返回失败（fail-closed），不进入可写状态。
         """
         self.warnings = []
         self.pending = []
+        self._path_loaded = False
         issues = self.library.load()
         if issues:
             self.warnings.extend(f"配置文件：{msg}" for msg in issues)
         try:
-            self._read_path()
+            raw, rtype = _read_registry_checked(self.reg)
+            new_state = self._build_path_state(raw, rtype)
         except Exception as e:  # noqa: BLE001
-            self.warnings.append(f"读取注册表失败：{e}")
             self.state = PathState()
+            return OpResult.fail(
+                f"读取用户级 PATH 失败：{e}\n\n"
+                "为避免在未读到现有 PATH 的情况下覆盖它，程序不会继续。\n"
+                "请检查 HKCU\\Environment\\Path 的访问权限和值类型后重试。")
+        self.state = new_state
+        self._path_loaded = True
         return OpResult.ok_result(warnings=list(self.warnings))
 
-    def _read_path(self) -> None:
-        """从注册表重建用户级 PATH：快照 + 工作序列。"""
-        raw, rtype = self.reg.read_user()
-        rtype = rtype or REG_EXPAND_SZ
+    def _build_path_state(self, raw: str, rtype: int) -> PathState:
+        """由已校验的 (raw, rtype) 构建新的 PATH 状态，不改动 self。"""
         base_items: list[BaseItem] = []
         rows: list[Row] = []
         anchor_no = 0
-        for token in (raw or "").split(";"):
+        for token in raw.split(";"):
             if not token.strip():
                 continue
             n = norm_path(token)
             if not n:
                 continue
-            managed = n in self._lib_norms()
             # R0：报备行的值取配置的规范形式（已统一为反斜杠），而非沿用
             # 注册表里可能存在的 '/' 旧串；锚点仍逐字保留（R2）。
-            canonical = self._lib_dir_for(n) if managed else token
-            base_items.append(BaseItem(value_raw=canonical, norm=n, was_managed=managed))
-            if managed:
-                tid = self._lib_id_for(n)
+            t = self.library.by_norm(n)
+            canonical = t.entry_dir if t is not None else token
+            base_items.append(BaseItem(value_raw=canonical, norm=n,
+                                       was_managed=t is not None))
+            if t is not None:
                 rows.append(Row(uid=gen_id(), kind=MANAGED,
-                                value_raw=canonical, norm=n, toolchain_id=tid,
-                                display_name=self._lib_name_for(n)))
+                                value_raw=canonical, norm=n, toolchain_id=t.id,
+                                display_name=t.name))
             else:
                 rows.append(Row(uid=gen_id(), kind=ANCHOR,
                                 value_raw=token, norm=n, anchor_seq=anchor_no))
                 anchor_no += 1
-        self.state.rows = rows
-        self.state.reg_type = rtype
-        self.state.base_raw = raw or ""
-        self.state.base_items = base_items
+        return PathState(rows=rows, reg_type=rtype, base_raw=raw, base_items=base_items)
 
     def _lib_id_for(self, n: str) -> str | None:
         t = self.library.by_norm(n)
@@ -680,14 +719,14 @@ class Engine:
             self.library.save()
 
     # ================================================================ 报备（R6 唯一；报备即接管 R1）
-    def register_toolchain(self, dirs) -> OpResult:
+    def register_toolchain(self, dirs: str | Iterable[str]) -> OpResult:
         """报备一个 / 一批目录（写入配置文件末尾）。显示名由路径末级派生。"""
         if isinstance(dirs, str):
             dirs = [dirs]
         added: list[Toolchain] = []
         taken = 0
         duplicates: list[str] = []
-        for raw in dirs or []:
+        for raw in dirs:
             d = clean_entry_dir(raw)
             if not d:
                 continue
@@ -820,7 +859,7 @@ class Engine:
         if len(visible_ids_in_order) != len(sub_positions):
             return                                       # 传入子集与现状不符，忽略
         new_full = list(full)
-        for pos, tid in zip(sub_positions, visible_ids_in_order):
+        for pos, tid in zip(sub_positions, visible_ids_in_order, strict=True):
             new_full[pos] = tid
         self.library.reorder(new_full)
         self.library.save()
@@ -831,7 +870,7 @@ class Engine:
         ordered = self._sort_by_library(tids)
         return self._move_in_at(ordered, where_bottom())
 
-    def move_in_drop(self, tids: list[str], where) -> OpResult:
+    def move_in_drop(self, tids: list[str], where: Where) -> OpResult:
         """跨栏拖入（拖到哪落到哪）快捷通道。"""
         ordered = self._sort_by_library(tids)
         return self._move_in_at(ordered, where)
@@ -840,7 +879,7 @@ class Engine:
         order = {t.id: i for i, t in enumerate(self.library.sorted())}
         return sorted({x for x in tids if x in order}, key=lambda x: order[x])
 
-    def _move_in_at(self, tids: list[str], where) -> OpResult:
+    def _move_in_at(self, tids: list[str], where: Where) -> OpResult:
         if not tids:
             return OpResult.fail("请先在左栏选中要移入的条目")
         in_path = {r.norm for r in self.rows()}
@@ -859,7 +898,7 @@ class Engine:
                                       warnings=skipped or None)
 
         rows = self.rows()
-        if isinstance(where, tuple) and where[0] == "before":
+        if isinstance(where, tuple):
             uid = where[1]
             pos = next((i for i, r in enumerate(rows) if r.uid == uid), None)
             if pos is None:
@@ -902,7 +941,7 @@ class Engine:
             rows = self.rows()
             idx = next(i for i, r in enumerate(rows) if r.uid == row.uid)
             rows.pop(idx)
-            if row.toolchain_id and row.toolchain_id not in seen:
+            if row.toolchain_id is not None and row.toolchain_id not in seen:
                 seen.add(row.toolchain_id)
                 tids_ordered.append(row.toolchain_id)
         if tids_ordered:
@@ -911,7 +950,7 @@ class Engine:
         self._commit(group, len(targets))
         return OpResult.ok_result(f"已生成移出待应用变更（{len(targets)} 项回库尾）")
 
-    def move_out_drop(self, uids: list[str], config_where) -> OpResult:
+    def move_out_drop(self, uids: list[str], config_where: Where) -> OpResult:
         """反向拖回（右→左）：右栏报备行拖回左栏「报备库」即移出（拖回即移出）。
 
         从 PATH 移除（生成待应用变更），并把对应报备写回配置文件：
@@ -936,7 +975,7 @@ class Engine:
         tids_ordered: list[str] = []
         seen: set[str] = set()
         for row in targets:
-            if row.toolchain_id and row.toolchain_id not in seen:
+            if row.toolchain_id is not None and row.toolchain_id not in seen:
                 seen.add(row.toolchain_id)
                 tids_ordered.append(row.toolchain_id)
 
@@ -949,12 +988,12 @@ class Engine:
         self._commit(group, len(targets))
         return OpResult.ok_result(f"已生成拖回移出待应用变更（{len(targets)} 项）")
 
-    def _library_reorder_to_slot(self, tids: list[str], where) -> None:
+    def _library_reorder_to_slot(self, tids: list[str], where: Where) -> None:
         """把 tids 这组报备移动到配置文件目标库位（其余保持相对顺序）。"""
         current = [t.id for t in self.library.sorted()]
         moved = [tid for tid in tids if tid in current]
         rest = [tid for tid in current if tid not in set(moved)]
-        if isinstance(where, tuple) and where[0] == "before":
+        if isinstance(where, tuple):
             marker = where[1]
             if marker in set(moved):               # 目标在被拖组内 → 追加末尾
                 order = rest + moved
@@ -976,7 +1015,7 @@ class Engine:
         return sorted({u for u in uids if u in rank}, key=lambda u: rank[u])
 
     # ================================================================ 右栏整组拖动（R4 / R5）
-    def move_group_rows(self, uids: list[str], where) -> OpResult:
+    def move_group_rows(self, uids: list[str], where: Where) -> OpResult:
         if not uids:
             return OpResult.fail("未选择可移动的行")
         ordered = self._display_order(uids)
@@ -990,7 +1029,7 @@ class Engine:
             group_rows.append(row)
 
         # 目标插入位（删除前坐标）
-        if isinstance(where, tuple) and where[0] == "before":
+        if isinstance(where, tuple):
             marker = where[1]
             if marker in set(uids):
                 return OpResult.ok_result("位置未变化")
@@ -1065,15 +1104,22 @@ class Engine:
     def refresh(self) -> OpResult:
         """刷新：重读配置文件 + 以注册表重建右栏，目录存在性随之重算。
 
-        合并原「重新载入配置」与「重读注册表」两个动作：全部待应用变更被放弃；
+        先读取并校验注册表，成功后才重载配置并提交新状态：读取失败时
+        配置文件、rows、pending 均保持不变。全部待应用变更被放弃；
         配置文件读不出来时抛 ConfigUnreadableError（调用方弹窗并退出）。
         """
-        issues = self.library.load()
-        self.pending = []
         try:
-            self._read_path()
+            raw, rtype = _read_registry_checked(self.reg)
         except Exception as e:  # noqa: BLE001
             return OpResult.fail(f"刷新失败：读取注册表出错：{e}")
+        issues = self.library.load()
+        try:
+            new_state = self._build_path_state(raw, rtype)
+        except Exception as e:  # noqa: BLE001
+            return OpResult.fail(f"刷新失败：重建 PATH 状态出错：{e}")
+        self.state = new_state
+        self._path_loaded = True
+        self.pending = []
         msg = "已刷新：重新载入配置文件、重读注册表，目录存在性已重新扫描"
         if issues:
             msg += "\n" + "\n".join(issues)
@@ -1138,7 +1184,18 @@ class Engine:
         return self.state.base_raw or ""
 
     def apply(self, confirm_long: bool = False) -> ApplyOutcome:
-        """全量写回用户级 PATH 整键。confirm_long: 用户已确认“仍然写入”超长 PATH。"""
+        """全量写回用户级 PATH 整键。confirm_long: 用户已确认“仍然写入”超长 PATH。
+
+        P0 安全约束：
+        * 必须先成功读取过当前 PATH（_path_loaded）才允许写入；
+        * 真正写入前重新读取注册表，与基线的 (原始值, 类型) 不一致即中止，
+          不覆盖外部改动，待应用变更保留。
+        """
+        if not self._path_loaded:
+            return ApplyOutcome(
+                ok=False, failed=[USER_LABEL],
+                messages=["尚未成功读取当前用户级 PATH，已拒绝写入。"
+                          "为避免覆盖现有 PATH，请重新启动程序或先「刷新」。"])
         to_write, too_long = self.apply_plan()
         if not to_write:
             return ApplyOutcome(ok=True, messages=["没有需要落盘的变更"])
@@ -1153,9 +1210,28 @@ class Engine:
             return ApplyOutcome(ok=True, skipped=[USER_LABEL],
                                 messages=[f"{USER_LABEL} PATH：超长，已按你的选择放弃该项"])
 
+        # 写入前重读真实注册表：外部只要改过原始值或类型，就中止本次整键写回。
+        try:
+            cur_raw, cur_type = _read_registry_checked(self.reg)
+        except Exception as e:  # noqa: BLE001
+            return ApplyOutcome(
+                ok=False, failed=[USER_LABEL],
+                messages=[f"写入前读取用户级 PATH 失败，未做任何改动：{e}\n"
+                          "变更仍保持待应用状态，可稍后重试或撤销。"])
+        if cur_raw != self.state.base_raw or cur_type != self.state.reg_type:
+            return ApplyOutcome(
+                ok=False, conflict=True, failed=[USER_LABEL],
+                messages=["用户级 PATH 已被外部程序改动，未写入。\n"
+                          "请先点「刷新」重新载入后再操作；"
+                          "当前待应用变更仍保留，可查看或撤销。"])
+
+        # 目标值与新基线一次性捕获，写入和基线更新使用同一快照。
+        target = self._target_value()
+        new_base_items = [BaseItem(value_raw=r.value_raw, norm=r.norm,
+                                   was_managed=r.kind == MANAGED) for r in self.state.rows]
         outcome = ApplyOutcome()
         try:
-            self.reg.write_user(self._target_value(), self.state.reg_type)
+            self.reg.write_user(target, self.state.reg_type)
         except PermissionError as e:
             outcome.failed.append(USER_LABEL)
             outcome.messages.append(f"{USER_LABEL} PATH 写入失败（需要权限）：{e}")
@@ -1171,9 +1247,8 @@ class Engine:
         _broadcast_environment_change()
         # 刷新快照并清空待应用
         st = self.state
-        st.base_raw = self._target_value()
-        st.base_items = [BaseItem(value_raw=r.value_raw, norm=r.norm,
-                                  was_managed=r.kind == MANAGED) for r in st.rows]
+        st.base_raw = target
+        st.base_items = new_base_items
         self.pending = []
         outcome.written.append(USER_LABEL)
         outcome.ok = True
@@ -1184,9 +1259,13 @@ class Engine:
 # ============================================================================
 # GUI：自绘控件与拖放列表
 # ============================================================================
-from PySide6.QtCore import Qt, QMimeData, QPoint, QThread, Signal, QTimer  # noqa: E402
+from PySide6.QtCore import (  # noqa: E402
+    QMimeData, QObject, QPoint, QRect, QThread, QTimer, Qt, Signal,
+)
 from PySide6.QtGui import (  # noqa: E402
-    QColor, QDrag, QKeySequence, QPainter, QPen, QShortcut,
+    QCloseEvent, QColor, QDrag, QDragEnterEvent, QDragLeaveEvent,
+    QDragMoveEvent, QDropEvent, QKeySequence, QPainter, QPaintEvent, QPen,
+    QShortcut,
 )
 from PySide6.QtWidgets import (  # noqa: E402
     QAbstractItemView, QApplication, QCheckBox, QDialog, QDialogButtonBox,
@@ -1210,14 +1289,27 @@ def make_mime(kind: str, ids: list[str]) -> QMimeData:
     return m
 
 
-def read_mime(mime: QMimeData):
-    if not mime or not mime.hasFormat(MIME_TYPE):
+def read_mime(mime: QMimeData | None) -> tuple[str, list[str]] | None:
+    if mime is None or not mime.hasFormat(MIME_TYPE):
         return None
     try:
-        data = json.loads(bytes(mime.data(MIME_TYPE)).decode("utf-8"))
-        return data.get("kind"), list(data.get("ids", []))
-    except (ValueError, UnicodeDecodeError):
+        data_raw = cast("object", json.loads(
+            bytes(mime.data(MIME_TYPE).data()).decode("utf-8")))
+    except ValueError:
         return None
+    if not isinstance(data_raw, dict):
+        return None
+    mapping = cast("dict[str, object]", data_raw)
+    kind_raw = mapping.get("kind")
+    ids_raw: object = mapping.get("ids", [])
+    if not isinstance(kind_raw, str) or not isinstance(ids_raw, list):
+        return None
+    ids: list[str] = []
+    for item in cast("list[object]", ids_raw):
+        if not isinstance(item, str):
+            return None
+        ids.append(item)
+    return kind_raw, ids
 
 
 def _chip(text: str, color: str, fg: str = "white") -> QLabel:
@@ -1257,6 +1349,33 @@ def delete_decl_text(name: str, entry_dir: str, in_path_managed: bool = False) -
     return text
 
 
+@runtime_checkable
+class Checkable(Protocol):
+    """带行内勾选框同步接口的行控件。"""
+
+    def set_checked(self, on: bool, emit: bool = True) -> None: ...
+
+
+class RowCallbacks(Protocol):
+    """行控件回调宿主（MainWindow 或测试 Stub）。"""
+
+    def on_toggle(self, ident: str, on: bool) -> None: ...
+
+    def on_step(self, uid: str, up: bool) -> None: ...
+
+    def on_missing_menu(self, panel: str, ident: str,
+                        button: QToolButton) -> None: ...
+
+
+def _item_value(item: QListWidgetItem, role: int) -> str | None:
+    value = cast("object", item.data(role))
+    return value if isinstance(value, str) else None
+
+
+def _item_id(item: QListWidgetItem) -> str | None:
+    return _item_value(item, ROLE_ID)
+
+
 class DragList(QListWidget):
     """带自定义载荷拖放的列表。
 
@@ -1264,10 +1383,10 @@ class DragList(QListWidget):
     library 接收 tools（内部排序）与 rows（反向拖回=移出）；path 接收 tools + rows。
     """
 
-    def __init__(self, kind: str, parent: QWidget | None = None):
+    def __init__(self, kind: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.kind = kind
-        self.owner = None            # 由 MainWindow 注入，用于执行 drop / 刷新
+        self.owner: MainWindow | None = None   # 由 MainWindow 注入，用于执行 drop / 刷新
         self._suppress = False
         self._drop_line_y: float | None = None   # 拖放提示线 y（viewport 坐标）
         self.setDragEnabled(True)
@@ -1297,15 +1416,13 @@ class DragList(QListWidget):
                     else self.owner._library_slot(self, pos))
         except Exception:
             return None
-        if slot is None:
-            return None
-        if isinstance(slot, tuple) and slot[0] == "before":
+        if isinstance(slot, tuple):
             ident = slot[1]
             for i in range(self.count()):
                 it = self.item(i)
                 if it.isHidden():
                     continue
-                if it.data(ROLE_ID) == ident:
+                if _item_id(it) == ident:
                     r = self.visualItemRect(it)
                     return float(r.top()) if r.isValid() else 0.0
             return 0.0
@@ -1348,7 +1465,7 @@ class DragList(QListWidget):
             self._drop_line_y = y
             self.viewport().update()
 
-    def paintEvent(self, e):
+    def paintEvent(self, e: QPaintEvent) -> None:
         super().paintEvent(e)
         if self._drop_line_y is None:
             return
@@ -1375,28 +1492,35 @@ class DragList(QListWidget):
 
     def has_id(self, ident: str) -> bool:
         for i in range(self.count()):
-            if self.item(i).data(ROLE_ID) == ident:
+            if _item_id(self.item(i)) == ident:
                 return True
         return False
 
+    def _ids_of(self, items: Iterable[QListWidgetItem]) -> list[str]:
+        result: list[str] = []
+        for item in items:
+            ident = _item_id(item)
+            if ident is not None:
+                result.append(ident)
+        return result
+
     def selected_ids(self) -> list[str]:
-        return [it.data(ROLE_ID) for it in self.selectedItems() if it.data(ROLE_ID)]
+        return self._ids_of(self.selectedItems())
 
     def all_ids(self) -> list[str]:
-        return [self.item(i).data(ROLE_ID) for i in range(self.count())
-                if self.item(i).data(ROLE_ID)]
+        return self._ids_of(self.item(i) for i in range(self.count()))
 
-    def id_at(self, pos: QPoint):
+    def id_at(self, pos: QPoint) -> str | None:
         it = self.itemAt(pos)
-        return it.data(ROLE_ID) if it else None
+        return _item_id(it) if it else None
 
     def select_ids(self, ids: set[str]) -> None:
         self._suppress = True
         try:
             for i in range(self.count()):
                 it = self.item(i)
-                it.setSelected(it.data(ROLE_ID) in ids and
-                               (it.flags() & Qt.ItemFlag.ItemIsSelectable))
+                it.setSelected(bool(_item_id(it) in ids
+                                    and (it.flags() & Qt.ItemFlag.ItemIsSelectable)))
         finally:
             self._suppress = False
 
@@ -1407,7 +1531,7 @@ class DragList(QListWidget):
         for i in range(self.count()):
             it = self.item(i)
             w = self.itemWidget(it)
-            if w is not None and hasattr(w, "set_checked"):
+            if isinstance(w, Checkable):
                 w.set_checked(it.isSelected(), emit=False)
         if self.owner:
             self.owner.on_panel_selection_changed(self.kind)
@@ -1417,7 +1541,9 @@ class DragList(QListWidget):
         selectable = item.flags() & Qt.ItemFlag.ItemIsSelectable
         if not selectable:
             return
-        anchor = item.data(ROLE_ID)
+        anchor = _item_id(item)
+        if anchor is None:
+            return
         self._suppress = True
         try:
             ids = self.selected_ids()
@@ -1429,7 +1555,8 @@ class DragList(QListWidget):
             self.clearSelection()
             for i in range(self.count()):
                 it = self.item(i)
-                if it.data(ROLE_ID) in ids and (it.flags() & Qt.ItemFlag.ItemIsSelectable):
+                if (_item_id(it) in ids
+                        and bool(it.flags() & Qt.ItemFlag.ItemIsSelectable)):
                     it.setSelected(True)
         finally:
             self._suppress = False
@@ -1439,16 +1566,17 @@ class DragList(QListWidget):
         """由行内勾选框触发：切换该项的选中态（保持其他选中项）。"""
         for i in range(self.count()):
             it = self.item(i)
-            if it.data(ROLE_ID) == ident:
+            if _item_id(it) == ident:
                 self._toggle_check_of(it, on)
                 return
 
     # ---------------- 拖放载荷
-    def startDrag(self, supportedActions):
+    def startDrag(self, supportedActions: Qt.DropAction) -> None:
         if self.kind == "path":
             # 仅允许拖动 managed 行：锚点在行内不可选，但保险起见再过滤一次
-            drag_ids = [it.data(ROLE_ID) for it in self.selectedItems()
-                        if it.data(ROLE_KIND) == "managed"]
+            drag_ids = self._ids_of(
+                it for it in self.selectedItems()
+                if _item_value(it, ROLE_KIND) == MANAGED)
             if not drag_ids:
                 return
             mime = make_mime("rows", drag_ids)
@@ -1459,15 +1587,16 @@ class DragList(QListWidget):
             mime = make_mime("tools", drag_ids)
         drag = QDrag(self)
         drag.setMimeData(mime)
-        drag.exec_(Qt.DropAction.MoveAction | Qt.DropAction.CopyAction, Qt.DropAction.MoveAction)
+        drag.exec_(Qt.DropAction.MoveAction | Qt.DropAction.CopyAction,
+                   Qt.DropAction.MoveAction)
 
-    def dragEnterEvent(self, e):
+    def dragEnterEvent(self, e: QDragEnterEvent) -> None:
         payload = read_mime(e.mimeData())
         if payload is None or not payload[1]:
             self._set_drop_line(None)
             e.ignore()
             return
-        kind, ids = payload
+        kind = payload[0]
         # 左栏接收：tools（内部排序 / 拖入右栏）与 rows（右栏反向拖回 = 移出）
         if self.kind == "library" and kind not in ("tools", "rows"):
             self._set_drop_line(None)
@@ -1476,13 +1605,13 @@ class DragList(QListWidget):
         e.acceptProposedAction()
         self._set_drop_line(self._drop_indicator_y(e.position().toPoint(), kind))
 
-    def dragMoveEvent(self, e):
+    def dragMoveEvent(self, e: QDragMoveEvent) -> None:
         payload = read_mime(e.mimeData())
         if payload is None or not payload[1]:
             self._set_drop_line(None)
             e.ignore()
             return
-        kind, ids = payload
+        kind = payload[0]
         if self.kind == "library" and kind not in ("tools", "rows"):
             self._set_drop_line(None)
             e.ignore()
@@ -1490,11 +1619,11 @@ class DragList(QListWidget):
         e.acceptProposedAction()
         self._set_drop_line(self._drop_indicator_y(e.position().toPoint(), kind))
 
-    def dragLeaveEvent(self, e):
+    def dragLeaveEvent(self, e: QDragLeaveEvent) -> None:
         super().dragLeaveEvent(e)
         self._set_drop_line(None)
 
-    def dropEvent(self, e):
+    def dropEvent(self, e: QDropEvent) -> None:
         self._set_drop_line(None)
         payload = read_mime(e.mimeData())
         if payload is None:
@@ -1506,10 +1635,11 @@ class DragList(QListWidget):
             e.ignore()
             return
         e.acceptProposedAction()
-        self.owner.handle_drop(self.kind, kind, ids, source, self, e.position().toPoint())
+        self.owner.handle_drop(self.kind, kind, ids, source, self,
+                               e.position().toPoint())
 
     # ---------------- 行右键菜单
-    def _on_context_menu(self, pos: QPoint):
+    def _on_context_menu(self, pos: QPoint) -> None:
         if self.owner:
             self.owner.on_list_context_menu(self.kind, self, pos)
 
@@ -1517,18 +1647,20 @@ class DragList(QListWidget):
 class LibraryRow(QFrame):
     """左栏条目：⠿ 名称 / 路径 / 目录缺失标黄 / 勾选。"""
 
-    def __init__(self, toolchain, selected: bool, callbacks):
+    def __init__(self, toolchain: Toolchain, selected: bool,
+                 callbacks: RowCallbacks) -> None:
         super().__init__()
         self.setObjectName("row")
         self.toolchain_id = toolchain.id
         self.callbacks = callbacks
+        self._missing_btn: QToolButton | None = None
         lay = QHBoxLayout(self)
         lay.setContentsMargins(6, 2, 6, 2)
         lay.setSpacing(6)
 
         self._cb = QCheckBox()
         self._cb.setToolTip("勾选用于批量移入 / 拖入")
-        self._cb.toggled.connect(lambda on: self._emit_toggle(on))
+        self._cb.toggled.connect(self._emit_toggle)
         lay.addWidget(self._cb)
 
         handle = QLabel("⠿")
@@ -1547,23 +1679,24 @@ class LibraryRow(QFrame):
         lay.addLayout(v, 1)
 
         if toolchain.dir_missing:
-            self._missing_btn = _missing_button("目录不存在：可重建目录或删除声明")
-            self._missing_btn.clicked.connect(
-                lambda: callbacks.on_missing_menu("library", self.toolchain_id,
-                                                  self._missing_btn))
-            lay.addWidget(self._missing_btn)
+            btn = _missing_button("目录不存在：可重建目录或删除声明")
+            btn.clicked.connect(
+                lambda: callbacks.on_missing_menu("library",
+                                                  self.toolchain_id, btn))
+            self._missing_btn = btn
+            lay.addWidget(btn)
         else:
             self._missing_btn = None
 
         lay.addWidget(_chip("报备库", "#9aa0a8"))
         self.set_checked(selected, emit=False)
 
-    def _emit_toggle(self, on: bool):
-        if self._cb.property("_prog"):
+    def _emit_toggle(self, on: bool) -> None:
+        if bool(cast("object", self._cb.property("_prog"))):
             return
-        self.callbacks.on_toggle(self.toolchain_id, bool(on))
+        self.callbacks.on_toggle(self.toolchain_id, on)
 
-    def set_checked(self, on: bool, emit: bool = True):
+    def set_checked(self, on: bool, emit: bool = True) -> None:
         self._cb.setProperty("_prog", not emit)
         self._cb.setChecked(on)
         self._cb.setProperty("_prog", False)
@@ -1572,7 +1705,8 @@ class LibraryRow(QFrame):
 class PathRow(QFrame):
     """右栏 PATH 行：锚点（锁定）或报备项（可勾选 / ▲▼ / 拖拽 / 右键）。"""
 
-    def __init__(self, row, selected: bool, callbacks, missing: bool = False):
+    def __init__(self, row: Row, selected: bool, callbacks: RowCallbacks,
+                 missing: bool = False) -> None:
         super().__init__()
         self.row_uid = row.uid
         self.kind = row.kind
@@ -1580,12 +1714,13 @@ class PathRow(QFrame):
         lay = QHBoxLayout(self)
         lay.setContentsMargins(6, 2, 6, 2)
         lay.setSpacing(6)
-        self._missing_btn = None
+        self._missing_btn: QToolButton | None = None
+        self._cb: QCheckBox | None = None
 
         if row.kind == "managed":
             self._cb = QCheckBox()
             self._cb.setToolTip("勾选用于批量移出 / 整组拖动")
-            self._cb.toggled.connect(lambda on: self._emit_toggle(on))
+            self._cb.toggled.connect(self._emit_toggle)
             lay.addWidget(self._cb)
             lay.addWidget(_chip("报备", "#1466d9"))
             h = QLabel("⠿")
@@ -1630,16 +1765,17 @@ class PathRow(QFrame):
             lay.addWidget(up)
             lay.addWidget(down)
 
-    def _missing(self, callbacks, uid: str) -> QToolButton:
+    def _missing(self, callbacks: RowCallbacks, uid: str) -> QToolButton:
         """失效行的可点黄标（锚点行也渲染，是它唯一的交互控件）。"""
         b = _missing_button("目录不存在：可重建目录或删除声明")
         b.clicked.connect(lambda: callbacks.on_missing_menu("path", uid, b))
         return b
 
-    def _emit_toggle(self, on: bool):
-        if self._cb.property("_prog"):
+    def _emit_toggle(self, on: bool) -> None:
+        if (self._cb is None
+                or bool(cast("object", self._cb.property("_prog")))):
             return
-        self.callbacks.on_toggle(self.row_uid, bool(on))
+        self.callbacks.on_toggle(self.row_uid, on)
 
     @staticmethod
     def _arrow(text: str, tip: str) -> QToolButton:
@@ -1650,8 +1786,8 @@ class PathRow(QFrame):
         b.setAutoRaise(True)
         return b
 
-    def set_checked(self, on: bool, emit: bool = True):
-        if self.kind != "managed":
+    def set_checked(self, on: bool, emit: bool = True) -> None:
+        if self._cb is None:
             return
         self._cb.setProperty("_prog", not emit)
         self._cb.setChecked(on)
@@ -1667,8 +1803,8 @@ class PathsDialog(QDialog):
     显示名由路径末级自动派生，不落盘；配置文件不保存名称字段。
     """
 
-    def __init__(self, parent=None, title="报备新目录",
-                 paths: list[str] | None = None, single: bool = False):
+    def __init__(self, parent: QWidget | None = None, title: str = "报备新目录",
+                 paths: list[str] | None = None, single: bool = False) -> None:
         super().__init__(parent)
         self.setWindowTitle(title)
         self.setModal(True)
@@ -1680,7 +1816,7 @@ class PathsDialog(QDialog):
         self.dir_edit = QPlainTextEdit()
         self.dir_edit.setPlaceholderText(r"例如 C:\Program Files\nodejs" + (""
             if single else "\n可每行一个目录，批量粘贴后一次报备"))
-        if paths:
+        if paths is not None:
             self.dir_edit.setPlainText("\n".join(paths))
         if single:
             self.dir_edit.setMaximumHeight(70)
@@ -1715,7 +1851,7 @@ class PathsDialog(QDialog):
         btns.rejected.connect(self.reject)
         lay.addWidget(btns)
 
-    def _update_preview(self):
+    def _update_preview(self) -> None:
         ps = self.paths()
         if ps and not self._single:
             self.preview.setText("将追加到配置末尾：" + "  ".join(
@@ -1723,7 +1859,7 @@ class PathsDialog(QDialog):
         elif ps:
             self.preview.setText(f"显示名：{derive_display_name(ps[0])}")
 
-    def _browse(self):
+    def _browse(self) -> None:
         d = QFileDialog.getExistingDirectory(
             self, "选择工具链可执行目录", self.dir_edit.toPlainText().strip() or "")
         if d:
@@ -1733,28 +1869,31 @@ class PathsDialog(QDialog):
         return [ln.strip() for ln in self.dir_edit.toPlainText().splitlines()
                 if ln.strip()]
 
-    def values(self):
+    def single_path(self) -> str:
         ps = self.paths()
-        return ps[0] if self._single else ps
+        return ps[0] if ps else ""
 
 
-def info(parent, text: str, title: str = "提示"):
-    QMessageBox.information(parent, title, text)
+def info(parent: QWidget | None, text: str, title: str = "提示") -> None:
+    _ = QMessageBox.information(parent, title, text)
 
 
-def warn(parent, text: str, title: str = "警告"):
-    QMessageBox.warning(parent, title, text)
+def warn(parent: QWidget | None, text: str, title: str = "警告") -> None:
+    _ = QMessageBox.warning(parent, title, text)
 
 
-def error(parent, text: str, title: str = "错误"):
-    QMessageBox.critical(parent, title, text)
+def error(parent: QWidget | None, text: str, title: str = "错误") -> None:
+    _ = QMessageBox.critical(parent, title, text)
 
 
-def confirm(parent, text: str, title: str = "确认", yes="确认", no="取消") -> bool:
+def confirm(parent: QWidget | None, text: str, title: str = "确认",
+            yes: str = "确认", no: str = "取消") -> bool:
     box = QMessageBox(QMessageBox.Icon.Question, title, text,
                       QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, parent)
-    box.button(QMessageBox.StandardButton.Yes).setText(yes)
-    box.button(QMessageBox.StandardButton.No).setText(no)
+    yes_btn = box.button(QMessageBox.StandardButton.Yes)
+    yes_btn.setText(yes)
+    no_btn = box.button(QMessageBox.StandardButton.No)
+    no_btn.setText(no)
     return box.exec() == QMessageBox.StandardButton.Yes
 
 
@@ -1765,10 +1904,12 @@ def config_unreadable_text(e: ConfigUnreadableError, extra: str = "") -> str:
             "请确认该文件未被其他程序占用、权限正常后再重新启动。" + extra)
 
 
-def fatal_config_unreadable(parent, e: ConfigUnreadableError, extra: str = "") -> None:
+def fatal_config_unreadable(parent: QWidget | None, e: ConfigUnreadableError,
+                            extra: str = "") -> None:
     """配置文件读不出来：弹窗告知用户并退出（全程不改动内存态）。"""
-    QMessageBox.critical(parent, "配置文件读取失败", config_unreadable_text(e, extra))
-    QApplication.exit(1)
+    _ = QMessageBox.critical(parent, "配置文件读取失败",
+                             config_unreadable_text(e, extra))
+    _ = QApplication.exit(1)
 
 
 # ============================================================================
@@ -1807,17 +1948,44 @@ class ApplyWorker(QThread):
     """应用 / 确认：在工作线程写注册表，避免写入期间冻结界面。"""
     done = Signal(object)
 
-    def __init__(self, engine: Engine, confirm_long: bool, parent=None):
+    def __init__(self, engine: Engine, confirm_long: bool,
+                 parent: QObject | None = None) -> None:
         super().__init__(parent)
         self.engine = engine
         self.confirm_long = confirm_long
 
-    def run(self):
+    def run(self) -> None:
         self.done.emit(self.engine.apply(confirm_long=self.confirm_long))
 
 
 class MainWindow(QWidget):
-    def __init__(self, engine: Engine):
+    # 由 _build_* / 初始化辅助方法赋值的实例属性，先声明类型满足严格检查
+    sel_label: QLabel
+    config_label: QLabel
+    filter_edit: QLineEdit
+    status_label: QLabel
+    pending_btn: QPushButton
+    apply_btn: QPushButton
+    confirm_btn: QPushButton
+    exit_btn: QPushButton
+    lib_head: QLabel
+    add_btn: QPushButton
+    lib_list: DragList
+    move_in_btn: QPushButton
+    move_in_note: QLabel
+    move_out_btn: QPushButton
+    move_out_note: QLabel
+    undo_btn: QPushButton
+    undo_note: QLabel
+    path_list: DragList
+    right_hint: QLabel
+    _undo_shortcut: QShortcut
+    _select_all_shortcut: QShortcut
+    _watch_timer: QTimer
+    _mut_btns: list[QPushButton] | None
+    _worker: ApplyWorker | None
+
+    def __init__(self, engine: Engine) -> None:
         super().__init__()
         self.engine = engine
         self.setWindowTitle(APP_DISPLAY_NAME)
@@ -1826,19 +1994,21 @@ class MainWindow(QWidget):
         self._sel_right: set[str] = set()
         self._pending_apply_ok = False       # 确认成功后退出
         self._applying = False               # 写盘期间禁止一切变更操作（防 UI 与 worker 竞态）
+        self._mut_btns = None
+        self._worker = None
         self._build_ui()
         self._refresh(keep_path_scroll=False)
         self._install_shortcuts()
         self._start_config_watcher()
 
-    def _start_config_watcher(self):
+    def _start_config_watcher(self) -> None:
         """轮询配置文件外部改动：提示是否重新载入，不自动覆盖界面状态。"""
         self._asking_reload = False
         self._watch_timer = QTimer(self)
         self._watch_timer.timeout.connect(self._check_config_external)
         self._watch_timer.start(1500)
 
-    def _check_config_external(self):
+    def _check_config_external(self) -> None:
         if self._asking_reload or self._applying or not self.isVisible():
             return
         if self.engine.library.external_changed():
@@ -1855,7 +2025,7 @@ class MainWindow(QWidget):
                 self.engine.library.mark_clean()   # 本次改动不再重复提示
 
     # ================================================================ UI 骨架
-    def _build_ui(self):
+    def _build_ui(self) -> None:
         root = QVBoxLayout(self)
         root.setContentsMargins(10, 8, 10, 8)
         root.setSpacing(6)
@@ -1890,17 +2060,22 @@ class MainWindow(QWidget):
         # ---- 三区
         split = QSplitter(Qt.Orientation.Horizontal)
         split.setChildrenCollapsible(False)
-        split.addWidget(self._build_left())
-        split.addWidget(self._build_center())
-        split.addWidget(self._build_right())
+        left, self.lib_head, self.add_btn, self.lib_list = self._build_left()
+        center, (self.move_in_btn, self.move_in_note, self.move_out_btn,
+                 self.move_out_note, self.undo_btn,
+                 self.undo_note) = self._build_center()
+        right, self.path_list, self.right_hint = self._build_right()
+        split.addWidget(left)
+        split.addWidget(center)
+        split.addWidget(right)
         split.setSizes([380, 110, 640])
         # 最低分辨率：保证极端缩放/拉伸下三栏与顶栏、底部操作条均完整可读
         # 760 = 左栏 240 + 中栏 110 + 右栏 280 + 边距/splitter 手柄约 30
         # 520 = 顶栏 + 两栏头部/提示 + 列表（仍留约 350px 可视区）+ 底部按钮条
         self.setMinimumSize(760, 520)
-        split.widget(0).setMinimumWidth(240)
-        split.widget(1).setMinimumWidth(110)
-        split.widget(2).setMinimumWidth(280)
+        left.setMinimumWidth(240)
+        center.setMinimumWidth(110)
+        right.setMinimumWidth(280)
         root.addWidget(split, 1)
 
         # ---- 底部操作条
@@ -1930,18 +2105,17 @@ class MainWindow(QWidget):
         bottom.addWidget(self.exit_btn)
         root.addLayout(bottom)
 
-    def _build_left(self) -> QWidget:
+    def _build_left(self) -> tuple[QWidget, QLabel, QPushButton, DragList]:
         box = QWidget()
         v = QVBoxLayout(box)
         v.setContentsMargins(0, 0, 0, 0)
         head = QHBoxLayout()
-        self.lib_head = QLabel("我的报备库")
-        self.lib_head.setObjectName("headline")
-        head.addWidget(self.lib_head)
+        lib_head = QLabel("我的报备库")
+        lib_head.setObjectName("headline")
+        head.addWidget(lib_head)
         head.addStretch(1)
         add_btn = QPushButton("＋ 报备新目录")
         add_btn.clicked.connect(self._on_register)
-        self.add_btn = add_btn
         head.addWidget(add_btn)
         v.addLayout(head)
 
@@ -1950,47 +2124,48 @@ class MainWindow(QWidget):
         hint.setWordWrap(True)
         v.addWidget(hint)
 
-        self.lib_list = DragList("library")
-        self.lib_list.owner = self
-        v.addWidget(self.lib_list, 1)
-        return box
+        lib_list = DragList("library")
+        lib_list.owner = self
+        v.addWidget(lib_list, 1)
+        return box, lib_head, add_btn, lib_list
 
-    def _build_center(self) -> QWidget:
+    def _build_center(self) -> tuple[QWidget, tuple[
+            QPushButton, QLabel, QPushButton, QLabel, QPushButton, QLabel]]:
         box = QWidget()
         v = QVBoxLayout(box)
         v.setContentsMargins(4, 0, 4, 0)
         v.addStretch(1)
-        self.move_in_btn = QPushButton("移入 →")
-        self.move_in_btn.setToolTip("把左栏选中组按库内顺序追加到用户级 PATH 底部")
-        self.move_in_btn.clicked.connect(self._on_move_in)
-        v.addWidget(self.move_in_btn)
-        self.move_in_note = QLabel("→ 用户级底部")
-        self.move_in_note.setObjectName("muted")
-        self.move_in_note.setAlignment(Qt.AlignmentFlag.AlignHCenter)
-        v.addWidget(self.move_in_note)
+        move_in_btn = QPushButton("移入 →")
+        move_in_btn.setToolTip("把左栏选中组按库内顺序追加到用户级 PATH 底部")
+        move_in_btn.clicked.connect(self._on_move_in)
+        v.addWidget(move_in_btn)
+        move_in_note = QLabel("→ 用户级底部")
+        move_in_note.setObjectName("muted")
+        move_in_note.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        v.addWidget(move_in_note)
         v.addSpacing(24)
-        self.move_out_btn = QPushButton("← 移出")
-        self.move_out_btn.setToolTip("把右栏选中报备项移出 PATH，按原顺序追加回报备库尾")
-        self.move_out_btn.clicked.connect(self._on_move_out)
-        v.addWidget(self.move_out_btn)
-        self.move_out_note = QLabel("移出 N 项回库尾")
-        self.move_out_note.setObjectName("muted")
-        self.move_out_note.setAlignment(Qt.AlignmentFlag.AlignHCenter)
-        v.addWidget(self.move_out_note)
+        move_out_btn = QPushButton("← 移出")
+        move_out_btn.setToolTip("把右栏选中报备项移出 PATH，按原顺序追加回报备库尾")
+        move_out_btn.clicked.connect(self._on_move_out)
+        v.addWidget(move_out_btn)
+        move_out_note = QLabel("移出 N 项回库尾")
+        move_out_note.setObjectName("muted")
+        move_out_note.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        v.addWidget(move_out_note)
         v.addSpacing(18)
         undo = QPushButton("撤销")
         undo.setToolTip("撤销最近一组待应用变更（Ctrl+Z）")
         undo.clicked.connect(self._on_undo)
-        self.undo_btn = undo
         v.addWidget(undo)
-        self.undo_note = QLabel("仅待应用阶段")
-        self.undo_note.setObjectName("muted")
-        self.undo_note.setAlignment(Qt.AlignmentFlag.AlignHCenter)
-        v.addWidget(self.undo_note)
+        undo_note = QLabel("仅待应用阶段")
+        undo_note.setObjectName("muted")
+        undo_note.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        v.addWidget(undo_note)
         v.addStretch(1)
-        return box
+        return box, (move_in_btn, move_in_note, move_out_btn,
+                     move_out_note, undo, undo_note)
 
-    def _build_right(self) -> QWidget:
+    def _build_right(self) -> tuple[QWidget, DragList, QLabel]:
         box = QWidget()
         v = QVBoxLayout(box)
         v.setContentsMargins(0, 0, 0, 0)
@@ -2003,21 +2178,23 @@ class MainWindow(QWidget):
         head.addWidget(lvl)
         head.addStretch(1)
         v.addLayout(head)
-        self.path_list = DragList("path")
-        self.path_list.owner = self
-        v.addWidget(self.path_list, 1)
-        self.right_hint = QLabel("")
-        self.right_hint.setObjectName("muted")
-        self.right_hint.setWordWrap(True)
-        v.addWidget(self.right_hint)
-        return box
+        path_list = DragList("path")
+        path_list.owner = self
+        v.addWidget(path_list, 1)
+        right_hint = QLabel("")
+        right_hint.setObjectName("muted")
+        right_hint.setWordWrap(True)
+        v.addWidget(right_hint)
+        return box, path_list, right_hint
 
-    def _install_shortcuts(self):
-        QShortcut(QKeySequence("Ctrl+Z"), self, activated=self._on_undo)
-        QShortcut(QKeySequence("Ctrl+A"), self, activated=self._select_all_path)
+    def _install_shortcuts(self) -> None:
+        self._undo_shortcut = QShortcut(
+            QKeySequence("Ctrl+Z"), self, self._on_undo)
+        self._select_all_shortcut = QShortcut(
+            QKeySequence("Ctrl+A"), self, self._select_all_path)
 
     # ================================================================ 渲染
-    def _rebuild_left(self):
+    def _rebuild_left(self) -> None:
         keep = self._sel_left & {t.id for t in self.engine.left_items()}
         self._sel_left = keep
         self.lib_list.clear()
@@ -2031,7 +2208,7 @@ class MainWindow(QWidget):
         self.lib_head.setText(f"报备库({cfg}) · 未加入 {len(items)} 项")
         self.config_label.setText(f"配置文件：{self.engine.library.path}")
 
-    def _rebuild_path(self):
+    def _rebuild_path(self) -> None:
         keep = self._sel_right
         self.path_list.clear()
         for r in self.engine.rows():
@@ -2047,7 +2224,7 @@ class MainWindow(QWidget):
         self._apply_filter(self.filter_edit.text())
         self._update_right_hint()
 
-    def _refresh(self, keep_path_scroll: bool = True):
+    def _refresh(self, keep_path_scroll: bool = True) -> None:
         pos = self.path_list.verticalScrollBar().value() if keep_path_scroll else 0
         self._rebuild_left()
         self._rebuild_path()
@@ -2055,11 +2232,13 @@ class MainWindow(QWidget):
         self._update_status()
 
     def _set_mutation_enabled(self, on: bool) -> None:
-        """批量开关所有会变更引擎状态的按钮（写盘期间全部禁用）。
+        """批量开关所有会变更引擎状态的控件（写盘期间全部禁用）。
 
-        按按钮文案动态收集，避免依赖按钮引用被改动。
+        除按钮外，两栏列表与过滤框也一并禁用：拖放、勾选、右键、行内 ▲▼ /
+        黄标按钮及 QTimer 延迟落地的拖放都随之失效（处理函数仍有 _applying 兜底守卫）。
+        按钮按文案动态收集，避免依赖按钮引用被改动。
         """
-        btns = getattr(self, "_mut_btns", None)
+        btns = self._mut_btns
         if btns is None:
             names = ("报备新目录", "刷新",
                      "移入", "移出", "撤销", "待应用", "应用", "确认", "退出")
@@ -2068,8 +2247,11 @@ class MainWindow(QWidget):
             self._mut_btns = btns
         for b in btns:
             b.setEnabled(on)
+        self.lib_list.setEnabled(on)
+        self.path_list.setEnabled(on)
+        self.filter_edit.setEnabled(on)
 
-    def _update_status(self):
+    def _update_status(self) -> None:
         lsel = len(self._sel_left)
         rsel = len(self._sel_right)
         self.sel_label.setText(f"已选 {lsel + rsel} 项（左 {lsel} + 右 {rsel}）")
@@ -2094,22 +2276,24 @@ class MainWindow(QWidget):
         if self._applying:                       # 写盘期间保持全禁，避免旁路重新启用
             self._set_mutation_enabled(False)
 
-    def _update_right_hint(self):
+    def _update_right_hint(self) -> None:
         self.right_hint.setText(
             "灰色【锚点】行是未报备的既有路径：顺序固定，不可勾选 / 移动；"
             "只有当目录不存在时，才可通过行内黄标重建目录或删除声明。"
             "报备行可多选整组拖动落位，或直接拖回左栏「报备库」= 移出。")
 
     # ================================================================ 选中回调（widgets 调用）
-    def on_panel_selection_changed(self, kind: str):
+    def on_panel_selection_changed(self, kind: str) -> None:
         if kind == "library":
             self._sel_left = set(self.lib_list.selected_ids())
         else:
             self._sel_right = set(self.path_list.selected_ids())
         self._update_status()
 
-    def on_toggle(self, ident: str, on: bool):
+    def on_toggle(self, ident: str, on: bool) -> None:
         # 由行内勾选框触发（ident 可能是 toolchain id 或 row uid）
+        if self._applying:
+            return
         if self.lib_list.has_id(ident):
             self.lib_list.set_id_checked(ident, on)
         elif self.path_list.has_id(ident):
@@ -2117,14 +2301,17 @@ class MainWindow(QWidget):
         self.on_panel_selection_changed("library")
         self.on_panel_selection_changed("path")
 
-    def on_step(self, uid: str, up: bool):
+    def on_step(self, uid: str, up: bool) -> None:
         if self._applying:
             return
         self._run_op(self.engine.step_move(uid, up))
 
     # ================================================================ 失效目录行内处置（R8）
-    def on_missing_menu(self, panel: str, ident: str, button) -> None:
+    def on_missing_menu(self, panel: str, ident: str,
+                        button: QToolButton) -> None:
         """点开失效行的黄标：第一项重建目录，第二项删除声明（文案随行身份变化）。"""
+        if self._applying:
+            return
         menu = QMenu(self)
         menu.addAction("重建目录", lambda: self._on_rebuild_dir(panel, ident))
         if panel == "library":
@@ -2134,12 +2321,13 @@ class MainWindow(QWidget):
             if row is None:
                 return
             label = "移出并删除声明" if row.kind == MANAGED else "删除声明"
-        act = menu.addAction(label, lambda: self._on_delete_missing(panel, ident))
-        act.setEnabled(not self._applying)       # 写盘期间删除禁用；重建不写注册表仍可执行
+        menu.addAction(label, lambda: self._on_delete_missing(panel, ident))
         menu.exec(button.mapToGlobal(QPoint(0, button.height())))
 
-    def _on_rebuild_dir(self, panel: str, ident: str):
+    def _on_rebuild_dir(self, panel: str, ident: str) -> None:
         """重建目录：成功静默刷新，失败弹错误框（不进待应用、不可撤销）。"""
+        if self._applying:
+            return
         if panel == "library":
             t = self.engine.library.by_id(ident)
             if not t:
@@ -2155,7 +2343,7 @@ class MainWindow(QWidget):
             error(self, res.message or "重建目录失败")
         self._refresh()
 
-    def _on_delete_missing(self, panel: str, ident: str):
+    def _on_delete_missing(self, panel: str, ident: str) -> None:
         """删除声明：统一确认文案，确认后按行的身份分派（R8.3）。"""
         if self._applying:
             return
@@ -2176,23 +2364,29 @@ class MainWindow(QWidget):
                        "删除声明", yes="删除声明", no="取消"):
                 self._after_result(self.engine.remove_missing_rows([row.uid]))
             return
-        t = self.engine.library.by_id(row.toolchain_id) if row.toolchain_id else None
+        tid = row.toolchain_id
+        if tid is None:
+            return
+        t = self.engine.library.by_id(tid)
         name = t.name if t else derive_display_name(row.value_raw)
         if confirm(self, delete_decl_text(name, t.entry_dir if t else row.value_raw,
                                           in_path_managed=True),
                    "移出并删除声明", yes="移出并删除声明", no="取消"):
-            self._after_result(self.engine.delete_toolchain(row.toolchain_id))
+            self._after_result(self.engine.delete_toolchain(tid))
 
     # ================================================================ 右键菜单
-    def on_list_context_menu(self, kind: str, listw: DragList, pos):
+    def on_list_context_menu(self, kind: str, listw: DragList,
+                             pos: QPoint) -> None:
         if self._applying:
             return
         item = listw.itemAt(pos)
         if not item:
             return
         menu = QMenu(self)
-        rkind = item.data(ROLE_KIND)
-        ident = item.data(ROLE_ID)
+        rkind = _item_value(item, ROLE_KIND)
+        ident = _item_id(item)
+        if ident is None:
+            return
         if kind == "library":
             t = self.engine.library.by_id(ident)
             if not t:
@@ -2217,8 +2411,9 @@ class MainWindow(QWidget):
 
     # ================================================================ 拖放（widgets 调用）
     def handle_drop(self, target_kind: str, payload_kind: str, ids: list[str],
-                    source, target_list: DragList, pos):
-        if not ids:
+                    source: QObject | None, target_list: DragList,
+                    pos: QPoint) -> None:
+        if self._applying or not ids:
             return
         # 左栏内部排序
         if target_kind == "library" and payload_kind == "tools":
@@ -2240,8 +2435,6 @@ class MainWindow(QWidget):
         # 反向拖回：右栏报备行拖回左栏「报备库」= 移出（拖回即移出）
         if target_kind == "library" and payload_kind == "rows":
             where = self._library_slot(target_list, pos)
-            if where is None:
-                return
             QTimer.singleShot(0, lambda: self._finish_drop(
                 payload_kind, ids, where, mode="library"))
             return
@@ -2249,11 +2442,12 @@ class MainWindow(QWidget):
         if target_kind != "path":
             return
         where = self._path_slot(target_list, pos)
-        if where is None:
-            return
         QTimer.singleShot(0, lambda: self._finish_drop(payload_kind, ids, where))
 
-    def _finish_drop(self, payload_kind: str, ids: list[str], where, mode="path"):
+    def _finish_drop(self, payload_kind: str, ids: list[str], where: Where,
+                     mode: str = "path") -> None:
+        if self._applying:
+            return
         if mode == "library":
             res = self.engine.move_out_drop(ids, where)
         elif payload_kind == "rows":
@@ -2262,7 +2456,7 @@ class MainWindow(QWidget):
             res = self.engine.move_in_drop(ids, where)
         self._after_result(res, quiet=True)
 
-    def _count_above(self, listw: DragList, pos) -> int:
+    def _count_above(self, listw: DragList, pos: QPoint) -> int:
         """落点 y 之上共有多少（未隐藏）条目。"""
         count = 0
         for i in range(listw.count()):
@@ -2277,10 +2471,10 @@ class MainWindow(QWidget):
             count += 1
         return count
 
-    def _path_slot(self, listw: DragList, pos):
+    def _path_slot(self, listw: DragList, pos: QPoint) -> Where:
         """根据落点 y 计算插入位：'top' / 'bottom' / ('before', row_uid)。"""
         n = listw.count()
-        rects = []
+        rects: list[tuple[int, QListWidgetItem, QRect]] = []
         for i in range(n):
             it = listw.item(i)
             if it.isHidden():
@@ -2293,7 +2487,7 @@ class MainWindow(QWidget):
             return "top"
         # 找包含 pos 的行，或第一个 top > pos 的行（即落在某行上方间隙）
         target_idx = None
-        for i, it, rect in rects:
+        for i, _it, rect in rects:
             if pos.y() < rect.top():
                 target_idx = i
                 break
@@ -2305,8 +2499,11 @@ class MainWindow(QWidget):
 
         it = listw.item(target_idx)
         rect = listw.visualItemRect(it)
+        ident = _item_id(it)
+        if ident is None:
+            return "bottom"
         if not (pos.y() > rect.top() + rect.height() / 2):   # 落在该行上半 → 排到它之前
-            return where_before(it.data(ROLE_ID))
+            return where_before(ident)
         # 下半 → 排到下一行之前（即落在该行之后）
         nxt = target_idx + 1
         while nxt < n:
@@ -2314,16 +2511,19 @@ class MainWindow(QWidget):
             if nit.isHidden():
                 nxt += 1
                 continue
-            return where_before(nit.data(ROLE_ID))
+            next_ident = _item_id(nit)
+            if next_ident is None:
+                return "bottom"
+            return where_before(next_ident)
         return "bottom"
 
-    def _library_slot(self, listw: DragList, pos):
+    def _library_slot(self, listw: DragList, pos: QPoint) -> Where:
         """反向拖回时按落点 y 计算配置文件插入位：'top' / 'bottom' / ('before', toolchain_id)。
 
         左栏每行 ROLE_ID = toolchain id；落到行间隙 = 插入该库位，落到空白区域 = 追加文件末尾。
         """
         n = listw.count()
-        rects = []
+        rects: list[tuple[int, QListWidgetItem, QRect]] = []
         for i in range(n):
             it = listw.item(i)
             if it.isHidden():
@@ -2335,7 +2535,7 @@ class MainWindow(QWidget):
         if not rects:                                  # 左栏为空 → 文件末尾
             return "bottom"
         target_idx = None
-        for i, it, rect in rects:
+        for i, _it, rect in rects:
             if pos.y() < rect.top():
                 target_idx = i
                 break
@@ -2346,8 +2546,11 @@ class MainWindow(QWidget):
             return "bottom"
         it = listw.item(target_idx)
         rect = listw.visualItemRect(it)
+        ident = _item_id(it)
+        if ident is None:
+            return "bottom"
         if not (pos.y() > rect.top() + rect.height() / 2):   # 该行上半 → 插入该行之前
-            return where_before(it.data(ROLE_ID))
+            return where_before(ident)
         # 下半 → 插入下一行之前；若已是最后一行则追加末尾
         nxt = target_idx + 1
         while nxt < n:
@@ -2355,25 +2558,35 @@ class MainWindow(QWidget):
             if nit.isHidden():
                 nxt += 1
                 continue
-            return where_before(nit.data(ROLE_ID))
+            next_ident = _item_id(nit)
+            if next_ident is None:
+                return "bottom"
+            return where_before(next_ident)
         return "bottom"
 
     # ================================================================ 中央按钮 & 工具栏动作
-    def _on_move_in(self):
+    def _on_move_in(self) -> None:
+        if self._applying:
+            return
         ids = self.lib_list.selected_ids()
         if not ids:
             info(self, "请先在左栏勾选 / 选中要移入的报备项")
             return
         if len(ids) > 1:
-            names = [self.engine.library.by_id(x).name for x in ids
-                     if self.engine.library.by_id(x)]
+            names: list[str] = []
+            for x in ids:
+                t = self.engine.library.by_id(x)
+                if t is not None:
+                    names.append(t.name)
             if not confirm(self, "将按库内顺序批量移入以下条目到用户级 PATH 底部：\n"
                                 + "\n".join(f"• {x}" for x in names),
                           "批量移入预览", yes="移入", no="取消"):
                 return
         self._after_result(self.engine.move_in_selected(ids))
 
-    def _on_move_out(self):
+    def _on_move_out(self) -> None:
+        if self._applying:
+            return
         uids = self.path_list.selected_ids()
         uids = [uid for uid in uids if self._row_by_uid(uid)]
         if not uids:
@@ -2388,10 +2601,10 @@ class MainWindow(QWidget):
             return
         self._after_result(self.engine.move_out_rows(uids))
 
-    def _row_by_uid(self, uid: str):
+    def _row_by_uid(self, uid: str) -> Row | None:
         return next((r for r in self.engine.rows() if r.uid == uid), None)
 
-    def _on_undo(self):
+    def _on_undo(self) -> None:
         if self._applying:
             return
         if self.engine.pending_count() == 0:
@@ -2412,7 +2625,7 @@ class MainWindow(QWidget):
                      "将一并丢失。")
         fatal_config_unreadable(self, e, extra)
 
-    def _on_refresh(self):
+    def _on_refresh(self) -> None:
         """刷新 = 重读配置 + 重读注册表 + 重新扫描存在性；有待应用变更时先确认放弃。"""
         if self._applying:
             return
@@ -2432,7 +2645,9 @@ class MainWindow(QWidget):
         self._sel_right.clear()
         self._after_result(res)
 
-    def _on_reload_config(self, quiet: bool = True):
+    def _on_reload_config(self, quiet: bool = True) -> None:
+        if self._applying:
+            return
         try:
             res = self.engine.reload_config()
         except ConfigUnreadableError as e:
@@ -2442,17 +2657,21 @@ class MainWindow(QWidget):
             self.engine.library.mark_clean()
         self._after_result(res, quiet=quiet)
 
-    def _on_register(self):
+    def _on_register(self) -> None:
+        if self._applying:
+            return
         dlg = PathsDialog(self, title="报备新目录")
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
-        dirs = dlg.values()
+        dirs = dlg.paths()
         if not dirs:
             return
         res = self.engine.register_toolchain(dirs)
         self._after_result(res)
 
-    def _on_edit(self, tid: str):
+    def _on_edit(self, tid: str) -> None:
+        if self._applying:
+            return
         t = self.engine.library.by_id(tid)
         if not t:
             return
@@ -2460,12 +2679,14 @@ class MainWindow(QWidget):
                           paths=[t.entry_dir], single=True)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
-        d = dlg.values()
+        d = dlg.single_path()
         if not d:
             return
         self._after_result(self.engine.update_toolchain(tid, d))
 
-    def _on_delete_library(self, tid: str):
+    def _on_delete_library(self, tid: str) -> None:
+        if self._applying:
+            return
         t = self.engine.library.by_id(tid)
         if not t:
             return
@@ -2474,9 +2695,11 @@ class MainWindow(QWidget):
             return
         self._after_result(self.engine.delete_toolchain(tid))
 
-    def _on_delete_library_path(self, uid: str):
+    def _on_delete_library_path(self, uid: str) -> None:
+        if self._applying:
+            return
         row = self._row_by_uid(uid)
-        if not row or not row.toolchain_id:
+        if row is None or row.toolchain_id is None or row.toolchain_id == "":
             return
         t = self.engine.library.by_id(row.toolchain_id)
         if not t:
@@ -2487,7 +2710,7 @@ class MainWindow(QWidget):
         self._after_result(self.engine.delete_toolchain(t.id))
 
     # ================================================================ 待应用预览
-    def _show_pending_dialog(self):
+    def _show_pending_dialog(self) -> None:
         if self._applying or self.engine.pending_count() == 0:
             return
         dlg = QDialog(self)
@@ -2506,7 +2729,7 @@ class MainWindow(QWidget):
         dlg.resize(480, 320)
         dlg.exec()
 
-    def _undo_pending_selected(self, lst: QListWidget, dlg: QDialog):
+    def _undo_pending_selected(self, lst: QListWidget, dlg: QDialog) -> None:
         row = lst.currentRow()
         if row < 0 or row >= len(self.engine.pending):
             return
@@ -2516,7 +2739,9 @@ class MainWindow(QWidget):
         self._after_result(res)
 
     # ================================================================ 应用 / 确认
-    def _do_apply(self, close_after: bool):
+    def _do_apply(self, close_after: bool) -> None:
+        if self._applying:
+            return
         if self.engine.pending_count() == 0:
             if close_after:
                 self.close()
@@ -2550,25 +2775,28 @@ class MainWindow(QWidget):
         self._worker.finished.connect(self._worker.deleteLater)
         self._worker.start()
 
-    def _on_apply_done(self, outcome):
+    def _on_apply_done(self, outcome: ApplyOutcome) -> None:
         self._applying = False
         self._set_mutation_enabled(True)         # 先放开，_update_status 再按状态细化
         msgs = list(outcome.messages)
-        if outcome.failed:
+        if outcome.conflict:
+            error(self, "\n".join(msgs) or "PATH 已被外部程序改动，未写入。",
+                  "PATH 已被外部修改")
+        elif outcome.failed:
             error(self, "\n".join(msgs) or "写入失败", "落盘失败")
         elif outcome.skipped:
             warn(self, "\n".join(msgs) or "部分被放弃", "已放弃超长项")
         elif outcome.ok and msgs:
             info(self, "\n".join(msgs), "已应用")
         self._refresh()
-        if self._pending_apply_ok and not outcome.failed:
+        if self._pending_apply_ok and not outcome.failed and not outcome.conflict:
             self.close()
         else:
             self._pending_apply_ok = False
             self._update_status()
 
     # ================================================================ 结果统一处理
-    def _after_result(self, res, quiet: bool = False):
+    def _after_result(self, res: OpResult | None, quiet: bool = False) -> None:
         if res is None:
             return
         if res.ok and res.message and not quiet:
@@ -2580,7 +2808,7 @@ class MainWindow(QWidget):
         self._refresh()
         self._update_status()
 
-    def _run_op(self, res):
+    def _run_op(self, res: OpResult | None) -> None:
         if res is None:
             return
         if not res.ok and res.message:
@@ -2589,23 +2817,25 @@ class MainWindow(QWidget):
             warn(self, "\n".join(res.warnings), "提示")
         self._refresh()
 
-    def _select_all_path(self):
+    def _select_all_path(self) -> None:
+        if self._applying:
+            return
         focus = self.focusWidget()
         target = self.path_list if focus is not self.lib_list else self.lib_list
         target.selectAll()
 
     # ================================================================ 过滤 & 关闭
-    def _apply_filter(self, text: str):
+    def _apply_filter(self, text: str) -> None:
         text = (text or "").strip().lower()
         for i in range(self.path_list.count()):
             it = self.path_list.item(i)
             if not text:
                 it.setHidden(False)
                 continue
-            it.setHidden(text not in (it.data(ROLE_SEARCH) or ""))
+            it.setHidden(text not in (_item_value(it, ROLE_SEARCH) or ""))
         self._update_status()
 
-    def closeEvent(self, e):
+    def closeEvent(self, e: QCloseEvent) -> None:
         if self._applying:                       # 写盘期间禁止关闭（避免 worker 线程随窗口销毁）
             e.ignore()
             return

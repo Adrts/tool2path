@@ -1,0 +1,15 @@
+{
+  "typeCheckingMode": "all",
+  "pythonVersion": "3.10",
+  "pythonPlatform": "Windows",
+  "venvPath": ".",
+  "venv": ".venv",
+  "reportImplicitOverride": "none",
+  "reportPrivateUsage": "none",
+  "reportUnusedCallResult": "none",
+  "reportUnannotatedClassAttribute": "none",
+  "reportImplicitStringConcatenation": "none",
+  "reportUnusedParameter": "none",
+  "reportUnreachable": "none",
+  "reportMissingSuperCall": "none"
+}

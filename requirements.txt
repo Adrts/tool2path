@@ -1,2 +1,6 @@
+# 与 pyproject.toml 同步
+# 运行依赖：[project].dependencies
 PySide6>=6.9
+
+# 打包依赖：[project.optional-dependencies].build
 pyinstaller
