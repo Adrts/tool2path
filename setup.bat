@@ -1,7 +1,7 @@
 @echo off
 cd /d "%~dp0"
-echo "ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½â»·ï¿½ï¿½"
+echo "´´½¨ÐéÄâ»·¾³"
 python -m venv .venv >nul 2>&1
-echo "ï¿½ï¿½×°ï¿½ï¿½ï¿½ï¿½"
+echo "°²×°ÒÀÀµ"
 .venv\Scripts\python -m pip install -r requirements.txt -i https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple >nul 2>&1
-echo "ï¿½ï¿½×°ï¿½ï¿½ï¿½"
+echo "°²×°Íê³É"
